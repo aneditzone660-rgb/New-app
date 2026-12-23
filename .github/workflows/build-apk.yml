@@ -1,0 +1,184 @@
+name: Build & Release KazisTube APK
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      build_release:
+        description: "Build signed release APK (requires keystore secrets)"
+        required: false
+        default: false
+        type: boolean
+      publish_release:
+        description: "Create/update GitHub Release KazisTube v1.0.0 with KazisTube.apk"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-debug-apk:
+    name: Build Debug APK & Publish Release (KazisTube.apk)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Accept Android SDK licenses and install required SDK packages
+        run: |
+          yes | sdkmanager --licenses > /dev/null
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-36" \
+            "platforms;android-37.0" \
+            "build-tools;36.0.0" || sdkmanager --install "platform-tools" "platforms;android-37" "build-tools;37.0.0"
+          sdkmanager --list_installed
+
+      - name: Ensure Gradle wrapper is executable
+        run: |
+          if [ ! -f ./gradlew ]; then
+            gradle wrapper --gradle-version 9.3.1
+          fi
+          chmod +x ./gradlew
+
+      - name: Generate CI debug keystore if missing
+        run: |
+          if [ ! -f ./debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore ./debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=KazisTube Debug,OU=KazisMods,O=KazisMods,L=NA,S=NA,C=US"
+          fi
+
+      - name: Run unit tests
+        run: ./gradlew :app:testDebugUnitTest --stacktrace
+
+      - name: Assemble Debug APK
+        run: ./gradlew :app:assembleDebug --stacktrace
+
+      - name: Verify APK integrity and rename to KazisTube.apk
+        run: |
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -s "$APK_PATH" ]; then
+            echo "ERROR: Built APK not found or empty at $APK_PATH"
+            exit 1
+          fi
+          cp "$APK_PATH" KazisTube.apk
+          BUILD_TOOLS=$(ls -d "$ANDROID_SDK_ROOT"/build-tools/* | sort -V | tail -n 1)
+          "$BUILD_TOOLS/apksigner" verify --print-certs KazisTube.apk
+          "$BUILD_TOOLS/aapt2" dump badging KazisTube.apk | head -n 5
+          sha256sum KazisTube.apk
+          ls -lh KazisTube.apk
+
+      - name: Upload KazisTube.apk workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: KazisTube-debug-apk
+          path: KazisTube.apk
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (KazisTube v1.0.0)
+        if: ${{ github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.publish_release == true) }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          name: "KazisTube v1.0.0"
+          body: |
+            ## KazisTube v1.0.0 — by KazisMods
+
+            Complete Android browser-integrated media detector and download manager.
+
+            ### Highlights
+            - Multi-tab secure WebView browser (Google/DuckDuckGo/Bing, desktop site, fullscreen video, SSL protection)
+            - Automatic network & DOM `<video>`/`<audio>` detection + dedicated manual page scan button
+            - Direct MP4/WebM/audio & VOD HLS (`.m3u8`) playlist downloading with real HTTP Range pause/resume detection
+            - Room database for downloads, bookmarks, browsing history, and settings
+            - Optional self-hosted `yt-dlp` extractor backend included under `/backend`
+
+            Download **`KazisTube.apk`** below to install on Android 7.0+ (API 24+).
+          files: KazisTube.apk
+          make_latest: "true"
+
+  build-release-apk:
+    name: Build Signed Release APK (Optional)
+    runs-on: ubuntu-latest
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_release == true }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install required Android SDK components
+        run: |
+          yes | sdkmanager --licenses > /dev/null
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-36" \
+            "platforms;android-37.0" \
+            "build-tools;36.0.0" || sdkmanager --install "platform-tools" "platforms;android-37" "build-tools;37.0.0"
+
+      - name: Decode Release Keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "ERROR: Set KEYSTORE_BASE64, STORE_PASSWORD, and KEY_PASSWORD repository secrets first."
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 --decode > my-upload-key.jks
+
+      - name: Assemble Release APK
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :app:assembleRelease --stacktrace
+
+      - name: Verify and rename release APK
+        run: |
+          APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -s "$APK_PATH" ]; then
+            echo "ERROR: Release APK not found or empty."
+            exit 1
+          fi
+          cp "$APK_PATH" KazisTube-release.apk
+          ls -lh KazisTube-release.apk
+
+      - name: Upload KazisTube-release.apk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: KazisTube-release-apk
+          path: KazisTube-release.apk
+          if-no-files-found: error

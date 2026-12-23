@@ -1,0 +1,131 @@
+package com.example
+
+import com.example.data.db.SearchEngine
+import com.example.media.ManifestParsers
+import com.example.util.UrlAndFormatUtils
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+
+@RunWith(RobolectricTestRunner::class)
+class KazisTubeUnitTest {
+
+    @Test
+    fun safeWebUrl_allowsHttpAndHttps_blocksUnsafeSchemes() {
+        assertTrue(UrlAndFormatUtils.isSafeWebUrl("https://example.com/video.mp4"))
+        assertTrue(UrlAndFormatUtils.isSafeWebUrl("http://127.0.0.1:8080/health"))
+        assertFalse(UrlAndFormatUtils.isSafeWebUrl("javascript:alert(1)"))
+        assertFalse(UrlAndFormatUtils.isSafeWebUrl("file:///etc/passwd"))
+        assertFalse(UrlAndFormatUtils.isSafeWebUrl("content://media/external/video/1"))
+        assertFalse(UrlAndFormatUtils.isSafeWebUrl(""))
+    }
+
+    @Test
+    fun candidateMediaDetection_ignoresImagesAndAds() {
+        assertTrue(UrlAndFormatUtils.isCandidateMediaUrl("https://cdn.example.com/clip.mp4?token=abc"))
+        assertTrue(UrlAndFormatUtils.isCandidateMediaUrl("https://cdn.example.com/master.m3u8"))
+        assertTrue(UrlAndFormatUtils.isCandidateMediaUrl("https://cdn.example.com/audio.mp3"))
+        assertFalse(UrlAndFormatUtils.isCandidateMediaUrl("https://cdn.example.com/poster.jpg"))
+        assertFalse(UrlAndFormatUtils.isCandidateMediaUrl("https://cdn.example.com/app.js"))
+        assertFalse(UrlAndFormatUtils.isCandidateMediaUrl("https://google-analytics.com/collect.mp4"))
+    }
+
+    @Test
+    fun resolveInputToUrl_handlesSearchQueriesAndDomains() {
+        assertEquals(
+            "https://vimeo.com",
+            UrlAndFormatUtils.resolveInputToUrl("vimeo.com", SearchEngine.GOOGLE),
+        )
+        assertEquals(
+            "https://www.google.com/search?q=kotlin%20compose",
+            UrlAndFormatUtils.resolveInputToUrl("kotlin compose", SearchEngine.GOOGLE),
+        )
+    }
+
+    @Test
+    fun sanitizeFileName_removesIllegalCharactersAndAddsExtension() {
+        val result = UrlAndFormatUtils.sanitizeFileName("My: Video / Test? *2026*", "mp4")
+        assertFalse(result.contains(':'))
+        assertFalse(result.contains('/'))
+        assertFalse(result.contains('?'))
+        assertTrue(result.endsWith(".mp4"))
+    }
+
+    @Test
+    fun formatHelpers_returnExpectedStrings() {
+        assertEquals("1.5 MB", UrlAndFormatUtils.formatBytes((1.5 * 1024 * 1024).toLong()))
+        assertEquals("2m 5s", UrlAndFormatUtils.formatEta(125))
+        assertEquals("1:05:09", UrlAndFormatUtils.formatDuration(3909.0))
+    }
+
+    @Test
+    fun hlsMasterParser_extractsSortedVariantsAndDetectsEncryption() {
+        val master = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,CODECS="avc1.4d401e,mp4a.40.2"
+            low/prog_index.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.2"
+            high/prog_index.m3u8
+        """.trimIndent()
+        val parsed = ManifestParsers.parseHlsPlaylist(master, "https://cdn.example.com/vod/master.m3u8")
+        assertTrue(parsed.isMaster)
+        assertFalse(parsed.isEncrypted)
+        assertEquals(2, parsed.formats.size)
+        assertEquals("1080p", parsed.formats.first().resolutionLabel)
+        assertEquals("https://cdn.example.com/vod/high/prog_index.m3u8", parsed.formats.first().url)
+
+        val encrypted = """
+            #EXTM3U
+            #EXT-X-KEY:METHOD=AES-128,URI="https://cdn.example.com/key.bin"
+            #EXTINF:4.0,
+            seg1.ts
+            #EXT-X-ENDLIST
+        """.trimIndent()
+        val encParsed = ManifestParsers.parseHlsMediaPlaylist(encrypted, "https://cdn.example.com/vod/list.m3u8")
+        assertTrue(encParsed.isEncrypted)
+        assertFalse(encParsed.isLive)
+        assertEquals(1, encParsed.segmentUrls.size)
+    }
+
+    @Test
+    fun dashParser_flagsContentProtectionDrm() {
+        val mpd = """
+            <MPD xmlns="urn:mpeg:dash:schema:mpd:2011">
+              <Period>
+                <AdaptationSet mimeType="video/mp4">
+                  <ContentProtection schemeIdUri="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"/>
+                  <Representation id="1" width="1280" height="720" bandwidth="2500000" codecs="avc1.4d401f"/>
+                </AdaptationSet>
+              </Period>
+            </MPD>
+        """.trimIndent()
+        val parsed = ManifestParsers.parseDashManifest(mpd, "https://cdn.example.com/stream.mpd")
+        assertTrue(parsed.isDrmProtected)
+        assertTrue(parsed.formats.all { it.isDrmProtected })
+    }
+
+    @Test
+    fun htmlMediaParser_findsOgVideoAndVideoSource() {
+        val html = """
+            <html>
+              <head>
+                <title>Sample Clip</title>
+                <meta property="og:image" content="/thumb.jpg"/>
+                <meta property="og:video" content="/videos/sample.mp4"/>
+              </head>
+              <body>
+                <video poster="/thumb.jpg">
+                  <source src="https://media.example.com/hd.webm" type="video/webm"/>
+                </video>
+              </body>
+            </html>
+        """.trimIndent()
+        val hits = ManifestParsers.parseHtmlMedia(html, "https://example.com/watch")
+        assertEquals(2, hits.size)
+        assertEquals("https://example.com/videos/sample.mp4", hits[0].url)
+        assertEquals("https://media.example.com/hd.webm", hits[1].url)
+    }
+}

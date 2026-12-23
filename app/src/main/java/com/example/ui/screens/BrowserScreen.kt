@@ -1,0 +1,867 @@
+package com.example.ui.screens
+
+import android.annotation.SuppressLint
+import android.content.Intent
+import android.graphics.Bitmap
+import android.net.Uri
+import android.net.http.SslError
+import android.os.Build
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.JavascriptInterface
+import android.webkit.SslErrorHandler
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material.icons.rounded.BookmarkBorder
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Computer
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.OpenInBrowser
+import androidx.compose.material.icons.rounded.Radar
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.WifiOff
+import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FloatingActionButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.example.media.MediaExtractorEngine
+import com.example.media.WebMediaDetectorScripts
+import com.example.model.BrowserTab
+import com.example.util.UrlAndFormatUtils
+import kotlinx.coroutines.flow.SharedFlow
+import org.json.JSONObject
+
+private class ValidatedMediaBridge(
+    private val expectedTabId: String,
+    private val onPayload: (tabId: String, json: String) -> Unit,
+) {
+    /**
+     * Strictly validates payload length and JSON structure before forwarding.
+     * Exposes NO file access, reflection, or command execution capabilities.
+     */
+    @JavascriptInterface
+    fun onMediaCandidate(rawJson: String?) {
+        if (rawJson.isNullOrBlank() || rawJson.length > 16_384) return
+        val isValid = runCatching {
+            val obj = JSONObject(rawJson)
+            val url = obj.optString("url")
+            UrlAndFormatUtils.isSafeWebUrl(url)
+        }.getOrDefault(false)
+        if (isValid) {
+            onPayload(expectedTabId, rawJson)
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun BrowserScreen(
+    tabs: List<BrowserTab>,
+    activeTabId: String,
+    homeUrl: String,
+    isCurrentBookmarked: Boolean,
+    autoDetectEnabled: Boolean,
+    navigationCommand: SharedFlow<Pair<String, String>>,
+    manualScanRequest: SharedFlow<String>,
+    onNavigateInput: (String) -> Unit,
+    onCreateTab: () -> Unit,
+    onSwitchTab: (String) -> Unit,
+    onCloseTab: (String) -> Unit,
+    onPageStarted: (String, String) -> Unit,
+    onProgressChanged: (String, Int) -> Unit,
+    onPageFinished: (String, String, String?, Boolean, Boolean) -> Unit,
+    onPageError: (String, String) -> Unit,
+    onAutoNetworkMedia: (String, String) -> Unit,
+    onDomMediaPayload: (String, String) -> Unit,
+    onManualScanTrigger: () -> Unit,
+    onManualScanResult: (String, String) -> Unit,
+    onOpenDetectedSheet: () -> Unit,
+    onToggleBookmark: () -> Unit,
+    onToggleDesktopMode: (String) -> Unit,
+    onToggleAutoDetect: () -> Unit,
+    onClearCache: () -> Unit,
+    onGoHomeScreen: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
+    val activeTab = tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
+
+    var addressInput by remember(activeTab.id, activeTab.url) { mutableStateOf(activeTab.url) }
+    var showTabSwitcher by remember { mutableStateOf(false) }
+    var showMenu by remember { mutableStateOf(false) }
+    var fullscreenView by remember { mutableStateOf<View?>(null) }
+    var fullscreenCallback by remember { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
+
+    // Cache one WebView instance per open tab so switching tabs preserves state
+    val webViewCache = remember { mutableStateMapOf<String, WebView>() }
+
+    // Clean up closed tabs' WebViews to prevent memory leaks
+    LaunchedEffect(tabs.map { it.id }) {
+        val aliveIds = tabs.map { it.id }.toSet()
+        val deadIds = webViewCache.keys.filter { it !in aliveIds }
+        deadIds.forEach { id ->
+            webViewCache.remove(id)?.apply {
+                stopLoading()
+                removeJavascriptInterface("KazisMediaBridge")
+                destroy()
+            }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            fullscreenCallback?.onCustomViewHidden()
+            webViewCache.values.forEach { wv ->
+                wv.stopLoading()
+                wv.removeJavascriptInterface("KazisMediaBridge")
+                wv.destroy()
+            }
+            webViewCache.clear()
+        }
+    }
+
+    // Handle external navigation commands from ViewModel
+    LaunchedEffect(navigationCommand) {
+        navigationCommand.collect { (tabId, url) ->
+            webViewCache[tabId]?.loadUrl(url)
+        }
+    }
+
+    // Handle manual detection requests from toolbar
+    LaunchedEffect(manualScanRequest) {
+        manualScanRequest.collect { tabId ->
+            val wv = webViewCache[tabId]
+            if (wv == null) {
+                onManualScanResult(tabId, "{}")
+            } else {
+                wv.evaluateJavascript(WebMediaDetectorScripts.MANUAL_SCAN_JS) { value ->
+                    // evaluateJavascript returns a JSON-encoded string literal
+                    val unwrapped = runCatching {
+                        if (value.isNullOrBlank() || value == "null") "{}"
+                        else org.json.JSONTokener(value).nextValue().toString()
+                    }.getOrDefault("{}")
+                    onManualScanResult(tabId, unwrapped)
+                }
+            }
+        }
+    }
+
+    // Sync desktop user-agent dynamically when toggled
+    LaunchedEffect(activeTab.id, activeTab.isDesktopMode) {
+        val wv = webViewCache[activeTab.id] ?: return@LaunchedEffect
+        val targetUa = if (activeTab.isDesktopMode) {
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 KazisTube/1.0"
+        } else {
+            MediaExtractorEngine.USER_AGENT
+        }
+        if (wv.settings.userAgentString != targetUa) {
+            wv.settings.userAgentString = targetUa
+            wv.reload()
+        }
+    }
+
+    // System back handling: exit fullscreen first, then WebView history, then Home
+    BackHandler {
+        when {
+            fullscreenView != null -> {
+                fullscreenCallback?.onCustomViewHidden()
+                fullscreenView = null
+                fullscreenCallback = null
+            }
+            webViewCache[activeTab.id]?.canGoBack() == true -> {
+                webViewCache[activeTab.id]?.goBack()
+            }
+            else -> onGoHomeScreen()
+        }
+    }
+
+    // Fullscreen HTML5 video container overlay
+    if (fullscreenView != null) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black),
+        ) {
+            AndroidView(
+                factory = {
+                    FrameLayout(it).apply {
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                        )
+                    }
+                },
+                update = { container ->
+                    container.removeAllViews()
+                    (fullscreenView?.parent as? ViewGroup)?.removeView(fullscreenView)
+                    fullscreenView?.let { container.addView(it) }
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+        return
+    }
+
+    Column(modifier = modifier.fillMaxSize()) {
+        // Top Address & Action Bar
+        Surface(
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 2.dp,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    // Address pill
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(44.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            val isHttps = activeTab.url.startsWith("https://", ignoreCase = true)
+                            Icon(
+                                imageVector = if (isHttps) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
+                                contentDescription = if (isHttps) "Secure connection" else "Unencrypted connection",
+                                tint = if (isHttps) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            BasicTextField(
+                                value = addressInput,
+                                onValueChange = { addressInput = it },
+                                singleLine = true,
+                                textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                ),
+                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                                keyboardActions = KeyboardActions(
+                                    onGo = {
+                                        focusManager.clearFocus()
+                                        onNavigateInput(addressInput)
+                                    }
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("browser_address_input"),
+                            )
+                        }
+                    }
+
+                    // Dedicated Manual Detect Button (48.dp touch target)
+                    IconButton(
+                        onClick = onManualScanTrigger,
+                        modifier = Modifier.testTag("browser_manual_detect_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Radar,
+                            contentDescription = "Scan page for videos",
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+
+                    // Overflow menu
+                    Box {
+                        IconButton(
+                            onClick = { showMenu = true },
+                            modifier = Modifier.testTag("browser_menu_button"),
+                        ) {
+                            Icon(Icons.Rounded.MoreVert, contentDescription = "More browser options")
+                        }
+                        DropdownMenu(
+                            expanded = showMenu,
+                            onDismissRequest = { showMenu = false },
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text(if (isCurrentBookmarked) "Remove Bookmark" else "Add Bookmark") },
+                                leadingIcon = {
+                                    Icon(
+                                        if (isCurrentBookmarked) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
+                                        contentDescription = null,
+                                    )
+                                },
+                                onClick = {
+                                    showMenu = false
+                                    onToggleBookmark()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(if (activeTab.isDesktopMode) "Mobile Site" else "Desktop Site") },
+                                leadingIcon = { Icon(Icons.Rounded.Computer, contentDescription = null) },
+                                onClick = {
+                                    showMenu = false
+                                    onToggleDesktopMode(activeTab.id)
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(if (autoDetectEnabled) "Auto-Detect: ON" else "Auto-Detect: OFF") },
+                                leadingIcon = { Icon(Icons.Rounded.Radar, contentDescription = null) },
+                                onClick = {
+                                    showMenu = false
+                                    onToggleAutoDetect()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Share URL") },
+                                leadingIcon = { Icon(Icons.Rounded.Share, contentDescription = null) },
+                                onClick = {
+                                    showMenu = false
+                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_TEXT, activeTab.url)
+                                    }
+                                    runCatching { context.startActivity(Intent.createChooser(shareIntent, "Share Link")) }
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Open in External Browser") },
+                                leadingIcon = { Icon(Icons.Rounded.OpenInBrowser, contentDescription = null) },
+                                onClick = {
+                                    showMenu = false
+                                    if (UrlAndFormatUtils.isSafeWebUrl(activeTab.url)) {
+                                        runCatching {
+                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(activeTab.url)))
+                                        }
+                                    }
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Clear Browser Cache") },
+                                leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null) },
+                                onClick = {
+                                    showMenu = false
+                                    onClearCache()
+                                },
+                            )
+                        }
+                    }
+                }
+
+                // Loading progress bar
+                if (activeTab.isLoading && activeTab.progress in 1..99) {
+                    LinearProgressIndicator(
+                        progress = { activeTab.progress / 100f },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(2.5.dp),
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    )
+                }
+            }
+        }
+
+        // Main WebView viewport + non-blocking floating Download Pill
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            AndroidView(
+                factory = { ctx ->
+                    FrameLayout(ctx).apply {
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                        )
+                    }
+                },
+                update = { container ->
+                    val tabId = activeTab.id
+                    val webView = webViewCache.getOrPut(tabId) {
+                        createConfiguredWebView(
+                            context = container.context,
+                            tabId = tabId,
+                            initialUrl = activeTab.url,
+                            desktopMode = activeTab.isDesktopMode,
+                            onPageStarted = { url -> onPageStarted(tabId, url) },
+                            onProgress = { pct -> onProgressChanged(tabId, pct) },
+                            onPageFinished = { url, title, canBack, canFwd ->
+                                onPageFinished(tabId, url, title, canBack, canFwd)
+                            },
+                            onPageError = { err -> onPageError(tabId, err) },
+                            onMediaRequest = { url -> onAutoNetworkMedia(tabId, url) },
+                            onDomMedia = { json -> onDomMediaPayload(tabId, json) },
+                            onShowFullscreen = { view, cb ->
+                                fullscreenView = view
+                                fullscreenCallback = cb
+                            },
+                            onHideFullscreen = {
+                                fullscreenView = null
+                                fullscreenCallback = null
+                            },
+                        )
+                    }
+                    if (container.childCount != 1 || container.getChildAt(0) !== webView) {
+                        container.removeAllViews()
+                        (webView.parent as? ViewGroup)?.removeView(webView)
+                        container.addView(
+                            webView,
+                            FrameLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                            ),
+                        )
+                    }
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+
+            // Error overlay when page fails to load
+            if (activeTab.errorDescription != null) {
+                Surface(
+                    color = MaterialTheme.colorScheme.background,
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(32.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.WifiOff,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(56.dp),
+                        )
+                        Spacer(Modifier.height(16.dp))
+                        Text(
+                            text = "Could not load page",
+                            style = MaterialTheme.typography.headlineSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = activeTab.errorDescription,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.height(20.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Button(onClick = { webViewCache[activeTab.id]?.reload() }) {
+                                Text("Retry")
+                            }
+                            Button(onClick = { onNavigateInput(homeUrl) }) {
+                                Text("Home")
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Floating Download Pill placed in upper-right safe margin so it never blocks video player controls
+            val count = activeTab.detectedMedia.size
+            androidx.compose.animation.AnimatedVisibility(
+                visible = count > 0,
+                enter = fadeIn() + scaleIn(initialScale = 0.8f),
+                exit = fadeOut() + scaleOut(targetScale = 0.8f),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 14.dp, end = 14.dp),
+            ) {
+                Surface(
+                    onClick = onOpenDetectedSheet,
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.primary,
+                    contentColor = Color.White,
+                    shadowElevation = FloatingActionButtonDefaults.elevation().let { 8.dp },
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("browser_floating_download_pill"),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(Icons.Rounded.Download, contentDescription = "View detected media", modifier = Modifier.size(20.dp))
+                        Text(
+                            text = if (count == 1) "1 Video" else "$count Media",
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                    }
+                }
+            }
+        }
+
+        // Bottom Browser Controls Strip
+        Surface(
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp)
+                    .padding(horizontal = 8.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(
+                    onClick = { webViewCache[activeTab.id]?.goBack() },
+                    enabled = activeTab.canGoBack,
+                    modifier = Modifier.testTag("browser_back_button"),
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
+                }
+                IconButton(
+                    onClick = { webViewCache[activeTab.id]?.goForward() },
+                    enabled = activeTab.canGoForward,
+                    modifier = Modifier.testTag("browser_forward_button"),
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowForward, contentDescription = "Forward")
+                }
+                IconButton(
+                    onClick = { webViewCache[activeTab.id]?.reload() },
+                    modifier = Modifier.testTag("browser_refresh_button"),
+                ) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = "Refresh")
+                }
+                IconButton(
+                    onClick = { onNavigateInput(homeUrl) },
+                    modifier = Modifier.testTag("browser_home_button"),
+                ) {
+                    Icon(Icons.Rounded.Home, contentDescription = "Browser home")
+                }
+                // Tab counter button with 48.dp touch target
+                IconButton(
+                    onClick = { showTabSwitcher = true },
+                    modifier = Modifier.testTag("browser_tabs_button"),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(24.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(MaterialTheme.colorScheme.primaryContainer),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "${tabs.size}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // Tab Switcher Bottom Sheet
+    if (showTabSwitcher) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showTabSwitcher = false },
+            sheetState = sheetState,
+            containerColor = MaterialTheme.colorScheme.surface,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 24.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Open Tabs (${tabs.size})",
+                        style = MaterialTheme.typography.headlineSmall,
+                    )
+                    Button(
+                        onClick = {
+                            onCreateTab()
+                            showTabSwitcher = false
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.testTag("tabs_new_tab_button"),
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("New Tab")
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(tabs, key = { it.id }) { tab ->
+                        val isActive = tab.id == activeTabId
+                        Surface(
+                            shape = MaterialTheme.shapes.medium,
+                            color = if (isActive) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
+                            else MaterialTheme.colorScheme.surfaceContainer,
+                            border = BorderStroke(
+                                if (isActive) 1.5.dp else 1.dp,
+                                if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(MaterialTheme.shapes.medium)
+                                .clickable {
+                                    onSwitchTab(tab.id)
+                                    showTabSwitcher = false
+                                },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(start = 14.dp, top = 8.dp, bottom = 8.dp, end = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(10.dp)
+                                        .clip(CircleShape)
+                                        .background(if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline),
+                                )
+                                Spacer(Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = tab.title.ifBlank { "New Tab" },
+                                        style = MaterialTheme.typography.titleSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = tab.url,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (tab.detectedMedia.isNotEmpty()) {
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.primary,
+                                        shape = RoundedCornerShape(999.dp),
+                                    ) {
+                                        Text(
+                                            text = "${tab.detectedMedia.size}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color.White,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                }
+                                IconButton(onClick = { onCloseTab(tab.id) }) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "Close tab")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+private fun createConfiguredWebView(
+    context: android.content.Context,
+    tabId: String,
+    initialUrl: String,
+    desktopMode: Boolean,
+    onPageStarted: (String) -> Unit,
+    onProgress: (Int) -> Unit,
+    onPageFinished: (String, String?, Boolean, Boolean) -> Unit,
+    onPageError: (String) -> Unit,
+    onMediaRequest: (String) -> Unit,
+    onDomMedia: (String) -> Unit,
+    onShowFullscreen: (View, WebChromeClient.CustomViewCallback) -> Unit,
+    onHideFullscreen: () -> Unit,
+): WebView {
+    return WebView(context).apply {
+        settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            databaseEnabled = true
+            loadWithOverviewMode = true
+            useWideViewPort = true
+            builtInZoomControls = true
+            displayZoomControls = false
+            mediaPlaybackRequiresUserGesture = true
+            allowFileAccess = false
+            allowContentAccess = false
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                safeBrowsingEnabled = true
+            }
+            userAgentString = if (desktopMode) {
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 KazisTube/1.0"
+            } else {
+                MediaExtractorEngine.USER_AGENT
+            }
+        }
+
+        addJavascriptInterface(
+            ValidatedMediaBridge(tabId) { id, payload ->
+                post { onDomMedia(payload) }
+            },
+            "KazisMediaBridge",
+        )
+
+        webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val url = request?.url?.toString() ?: return false
+                // Block unsafe schemes like file://, javascript:, or intent hijacking
+                return !UrlAndFormatUtils.isSafeWebUrl(url)
+            }
+
+            override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                val url = request?.url?.toString()
+                if (!url.isNullOrBlank() && UrlAndFormatUtils.isCandidateMediaUrl(url)) {
+                    post { onMediaRequest(url) }
+                }
+                return super.shouldInterceptRequest(view, request)
+            }
+
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                if (!url.isNullOrBlank()) onPageStarted(url)
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                val safeUrl = url.orEmpty()
+                onPageFinished(safeUrl, view?.title, view?.canGoBack() == true, view?.canGoForward() == true)
+                // Install hardened passive DOM observer for dynamically loaded <video>/<audio>
+                if (UrlAndFormatUtils.isSafeWebUrl(safeUrl)) {
+                    view?.evaluateJavascript(WebMediaDetectorScripts.AUTO_OBSERVER_JS, null)
+                }
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?,
+            ) {
+                super.onReceivedError(view, request, error)
+                if (request?.isForMainFrame == true) {
+                    val desc = error?.description?.toString().orEmpty().ifBlank { "Unable to reach website." }
+                    onPageError(desc)
+                }
+            }
+
+            override fun onReceivedSslError(
+                view: WebView?,
+                handler: SslErrorHandler?,
+                error: SslError?,
+            ) {
+                // Security requirement: NEVER bypass or ignore SSL certificate verification errors.
+                handler?.cancel()
+                onPageError("Blocked unsafe SSL certificate on this website.")
+            }
+        }
+
+        webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                super.onProgressChanged(view, newProgress)
+                onProgress(newProgress)
+            }
+
+            override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                if (view != null && callback != null) {
+                    onShowFullscreen(view, callback)
+                }
+            }
+
+            override fun onHideCustomView() {
+                onHideFullscreen()
+            }
+        }
+
+        if (UrlAndFormatUtils.isSafeWebUrl(initialUrl)) {
+            loadUrl(initialUrl)
+        }
+    }
+}
