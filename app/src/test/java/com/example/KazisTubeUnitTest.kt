@@ -1,7 +1,9 @@
 package com.example
 
+import android.webkit.WebViewClient
 import com.example.data.db.SearchEngine
 import com.example.media.ManifestParsers
+import com.example.util.NetworkConnectivityHelper
 import com.example.util.UrlAndFormatUtils
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -128,4 +130,49 @@ class KazisTubeUnitTest {
         assertEquals("https://example.com/videos/sample.mp4", hits[0].url)
         assertEquals("https://media.example.com/hd.webm", hits[1].url)
     }
+
+    @Test
+    fun formatResolutionLabel_neverInventsBogusLabels() {
+        assertEquals("4K", NetworkConnectivityHelper.formatResolutionLabel(3840, 2160, "mp4"))
+        assertEquals("1080p", NetworkConnectivityHelper.formatResolutionLabel(1920, 1080, "mp4"))
+        assertEquals("720p", NetworkConnectivityHelper.formatResolutionLabel(1280, 720, "webm"))
+        // Non-standard widthxheight must NOT become "1024p"
+        assertEquals("1024×576", NetworkConnectivityHelper.formatResolutionLabel(1024, 576, "mp4"))
+        assertEquals("MP4", NetworkConnectivityHelper.formatResolutionLabel(0, 0, "mp4"))
+    }
+
+    @Test
+    fun describeHttpDownloadError_distinguishesAuthForbiddenNotFoundExpiredRateLimit() {
+        assertTrue(NetworkConnectivityHelper.describeHttpDownloadError(401).contains("401"))
+        assertTrue(NetworkConnectivityHelper.describeHttpDownloadError(403).contains("403"))
+        assertTrue(NetworkConnectivityHelper.describeHttpDownloadError(404).contains("404"))
+        assertTrue(NetworkConnectivityHelper.describeHttpDownloadError(410).contains("410"))
+        assertTrue(NetworkConnectivityHelper.describeHttpDownloadError(416).contains("416"))
+        val rl = NetworkConnectivityHelper.describeHttpDownloadError(429, retryAfterSec = 45)
+        assertTrue(rl.contains("429") && rl.contains("45s"))
+    }
+
+    @Test
+    fun describeWebViewError_separatesOfflineFromDnsTimeoutAndSsl() {
+        val offline = NetworkConnectivityHelper.describeWebViewError(
+            WebViewClient.ERROR_HOST_LOOKUP, "ERR_NAME_NOT_RESOLVED", isOnline = false
+        )
+        assertEquals("No Internet Connection", offline.first)
+
+        val dns = NetworkConnectivityHelper.describeWebViewError(
+            WebViewClient.ERROR_HOST_LOOKUP, "ERR_NAME_NOT_RESOLVED", isOnline = true
+        )
+        assertEquals("Site Address Not Found", dns.first)
+
+        val timeout = NetworkConnectivityHelper.describeWebViewError(
+            WebViewClient.ERROR_TIMEOUT, "ERR_CONNECTION_TIMED_OUT", isOnline = true
+        )
+        assertEquals("Connection Timed Out", timeout.first)
+
+        val ssl = NetworkConnectivityHelper.describeWebViewError(
+            WebViewClient.ERROR_FAILED_SSL_HANDSHAKE, "SSL error", isOnline = true
+        )
+        assertEquals("Secure Connection Failed", ssl.first)
+    }
 }
+

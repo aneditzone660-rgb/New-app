@@ -1,13 +1,19 @@
 package com.example.media
 
+import android.net.Uri
+import android.webkit.CookieManager
 import com.example.model.DetectedMedia
 import com.example.model.DetectionSource
 import com.example.model.ExtractionResult
 import com.example.model.MediaFormatOption
 import com.example.model.MediaKind
+import com.example.util.NetworkConnectivityHelper
 import com.example.util.UrlAndFormatUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.Cookie
+import okhttp3.CookieJar
+import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.Locale
@@ -20,6 +26,37 @@ data class MediaProbeInfo(
     val supportsResume: Boolean,
     val statusCode: Int,
 )
+
+/**
+ * Safely bridges authorized WebView session cookies into OkHttp so direct media
+ * links served behind session-bound CDNs do not fail unnecessarily with HTTP 403.
+ */
+class WebViewCookieJar : CookieJar {
+    override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+        // Keep session mutations read-only from WebView CookieManager unless already present
+    }
+
+    override fun loadForRequest(url: HttpUrl): List<Cookie> {
+        val raw = runCatching { CookieManager.getInstance().getCookie(url.toString()) }.getOrNull()
+        if (raw.isNullOrBlank()) return emptyList()
+        return raw.split(';')
+            .mapNotNull { pair ->
+                val idx = pair.indexOf('=')
+                if (idx <= 0) return@mapNotNull null
+                val name = pair.substring(0, idx).trim()
+                val value = pair.substring(idx + 1).trim()
+                if (name.isEmpty()) return@mapNotNull null
+                runCatching {
+                    Cookie.Builder()
+                        .name(name)
+                        .value(value)
+                        .domain(url.host)
+                        .path("/")
+                        .build()
+                }.getOrNull()
+            }
+    }
+}
 
 class MediaExtractorEngine(
     val okHttpClient: OkHttpClient = defaultHttpClient(),
@@ -42,8 +79,35 @@ class MediaExtractorEngine(
     suspend fun testSelfHostedBackend(backendUrl: String): Result<String> =
         selfHostedClient.checkHealth(backendUrl)
 
+    fun buildOriginHeader(pageUrl: String?): String? {
+        if (pageUrl.isNullOrBlank() || !UrlAndFormatUtils.isSafeWebUrl(pageUrl)) return null
+        val uri = runCatching { Uri.parse(pageUrl) }.getOrNull() ?: return null
+        val scheme = uri.scheme ?: return null
+        val host = uri.host ?: return null
+        return "$scheme://$host"
+    }
+
+    fun applyPermittedHeaders(builder: Request.Builder, mediaUrl: String, sourcePageUrl: String?) {
+        builder.header("User-Agent", USER_AGENT)
+        builder.header("Accept", "*/*")
+        builder.header("Accept-Language", "en-US,en;q=0.9")
+        if (!sourcePageUrl.isNullOrBlank() && UrlAndFormatUtils.isSafeWebUrl(sourcePageUrl)) {
+            builder.header("Referer", sourcePageUrl)
+            buildOriginHeader(sourcePageUrl)?.let { origin ->
+                if (!mediaUrl.equals(sourcePageUrl, ignoreCase = true)) {
+                    builder.header("Origin", origin)
+                }
+            }
+        }
+        // Attach authorized cookies for same-domain media only
+        runCatching {
+            val cookie = CookieManager.getInstance().getCookie(mediaUrl)
+            if (!cookie.isNullOrBlank()) builder.header("Cookie", cookie)
+        }
+    }
+
     /**
-     * Probes headers for a media URL to verify Content-Type, file size, and real Range resume support.
+     * Probes headers for a media URL to verify Content-Type, file size, redirects, and real Range resume support.
      */
     suspend fun probeMediaUrl(url: String, referer: String? = null): MediaProbeInfo? =
         withContext(Dispatchers.IO) {
@@ -52,12 +116,7 @@ class MediaExtractorEngine(
                 val headReq = Request.Builder()
                     .url(url)
                     .head()
-                    .apply {
-                        header("User-Agent", USER_AGENT)
-                        if (!referer.isNullOrBlank() && UrlAndFormatUtils.isSafeWebUrl(referer)) {
-                            header("Referer", referer)
-                        }
-                    }
+                    .apply { applyPermittedHeaders(this, url, referer) }
                     .build()
 
                 okHttpClient.newCall(headReq).execute().use { resp ->
@@ -73,23 +132,36 @@ class MediaExtractorEngine(
                             statusCode = resp.code,
                         )
                     }
+                    // If explicitly blocked with 401/404/410, surface status without pretending OK
+                    if (resp.code in listOf(401, 404, 410)) {
+                        return@withContext MediaProbeInfo(
+                            finalUrl = resp.request.url.toString(),
+                            contentType = "",
+                            contentLength = -1L,
+                            supportsResume = false,
+                            statusCode = resp.code,
+                        )
+                    }
                 }
 
-                // Fallback: single-byte Range GET when servers reject HEAD
+                // Fallback: single-byte Range GET when servers reject HEAD with 403/405
                 val getReq = Request.Builder()
                     .url(url)
                     .get()
-                    .header("User-Agent", USER_AGENT)
                     .header("Range", "bytes=0-0")
-                    .apply {
-                        if (!referer.isNullOrBlank() && UrlAndFormatUtils.isSafeWebUrl(referer)) {
-                            header("Referer", referer)
-                        }
-                    }
+                    .apply { applyPermittedHeaders(this, url, referer) }
                     .build()
 
                 okHttpClient.newCall(getReq).execute().use { resp ->
-                    if (!resp.isSuccessful && resp.code != 206) return@withContext null
+                    if (!resp.isSuccessful && resp.code != 206) {
+                        return@withContext MediaProbeInfo(
+                            finalUrl = resp.request.url.toString(),
+                            contentType = "",
+                            contentLength = -1L,
+                            supportsResume = false,
+                            statusCode = resp.code,
+                        )
+                    }
                     val contentType = resp.header("Content-Type").orEmpty().substringBefore(';').trim()
                     val contentRangeTotal = resp.header("Content-Range")
                         ?.substringAfter('/', "")?.toLongOrNull()
@@ -108,8 +180,8 @@ class MediaExtractorEngine(
         }
 
     /**
-     * Expands a single raw media URL (direct MP4/WebM/MP3, HLS .m3u8, or DASH .mpd) into a
-     * verified [DetectedMedia] record with only genuinely available formats.
+     * Expands a single raw media URL into a verified [DetectedMedia] record with ONLY
+     * genuinely available formats and accurate resolution labels.
      */
     suspend fun inspectMediaCandidate(
         mediaUrl: String,
@@ -204,40 +276,44 @@ class MediaExtractorEngine(
 
         // 3. Direct Video / Audio File
         val probe = probeMediaUrl(mediaUrl, sourcePageUrl)
-        val ext = UrlAndFormatUtils.extractExtension(probe?.finalUrl ?: mediaUrl)
+        if (probe != null && probe.contentType.startsWith("text/html", ignoreCase = true)) {
+            return@withContext null
+        }
+
+        val finalUrl = probe?.finalUrl ?: mediaUrl
+        val ext = UrlAndFormatUtils.extractExtension(finalUrl)
             .ifBlank { extensionFromMime(probe?.contentType.orEmpty()) }
             .ifBlank { if (UrlAndFormatUtils.isAudioUrl(mediaUrl)) "mp3" else "mp4" }
 
         val isAudio = ext in setOf("mp3", "m4a", "aac", "ogg", "opus", "wav", "flac") ||
             probe?.contentType?.startsWith("audio/", ignoreCase = true) == true
-        val resLabel = when {
-            isAudio -> "Audio"
-            heightHint > 0 -> "${heightHint}p"
-            widthHint > 0 -> "${widthHint}w"
-            else -> ext.uppercase(Locale.ROOT)
+        // Honest resolution label derived strictly from actual dimensions (never invents 1024p!)
+        val resLabel = if (isAudio) {
+            "Audio"
+        } else {
+            NetworkConnectivityHelper.formatResolutionLabel(widthHint, heightHint, ext)
         }
         val mime = probe?.contentType?.takeIf { it.startsWith("video/") || it.startsWith("audio/") }
             ?: UrlAndFormatUtils.mimeTypeForExtension(ext)
 
-        // Filter out suspiciously tiny non-media responses (e.g., 1KB HTML error page)
-        if (probe != null && probe.contentType.startsWith("text/html", ignoreCase = true)) {
-            return@withContext null
+        val noteText = when {
+            probe != null && probe.statusCode in listOf(401, 403) ->
+                "Server returned HTTP ${probe.statusCode} during probe — link may require browser session or refresh"
+            probe?.supportsResume == true -> "Direct download • Pause/Resume supported"
+            probe != null -> "Direct download • Server does not advertise resume"
+            else -> "Direct media link detected"
         }
 
         val format = MediaFormatOption(
             id = "direct_${ext}_${mediaUrl.hashCode()}",
-            url = probe?.finalUrl ?: mediaUrl,
+            url = finalUrl,
             container = ext.uppercase(Locale.ROOT),
             resolutionLabel = resLabel,
             mimeType = mime,
             fileSizeBytes = probe?.contentLength ?: -1L,
             isAudioOnly = isAudio,
-            supportsResume = probe?.supportsResume ?: false,
-            note = when {
-                probe?.supportsResume == true -> "Direct download • Pause/Resume supported"
-                probe != null -> "Direct download • Server does not advertise resume"
-                else -> "Direct media link detected"
-            },
+            supportsResume = probe?.supportsResume == true,
+            note = noteText,
         )
 
         DetectedMedia(
@@ -254,13 +330,11 @@ class MediaExtractorEngine(
         )
     }
 
-    /**
-     * Full analysis pipeline for a pasted URL or manual page scan.
-     */
     suspend fun analyzeUrl(
         targetUrl: String,
         backendUrl: String,
         domCandidates: List<DetectedMedia> = emptyList(),
+        hasBlobStream: Boolean = false,
     ): ExtractionResult = withContext(Dispatchers.IO) {
         if (!UrlAndFormatUtils.isSafeWebUrl(targetUrl)) {
             return@withContext ExtractionResult(
@@ -276,7 +350,6 @@ class MediaExtractorEngine(
             merged[UrlAndFormatUtils.normalizeDedupeKey(item.primaryUrl)] = item
         }
 
-        // Case A: Direct media or manifest link
         if (UrlAndFormatUtils.isCandidateMediaUrl(targetUrl)) {
             inspectMediaCandidate(
                 mediaUrl = targetUrl,
@@ -296,7 +369,6 @@ class MediaExtractorEngine(
             )
         }
 
-        // Case B: Optional self-hosted yt-dlp backend (if user configured one)
         val cleanBackend = backendUrl.trim()
         if (cleanBackend.isNotEmpty()) {
             val remote = selfHostedClient.extract(cleanBackend, targetUrl)
@@ -316,7 +388,6 @@ class MediaExtractorEngine(
             }
         }
 
-        // Case C: Local HTML inspection for direct/embedded video tags & JSON-LD
         val html = fetchText(targetUrl, targetUrl, maxBytes = 1_500_000)
         if (!html.isNullOrBlank()) {
             val hits = ManifestParsers.parseHtmlMedia(html, targetUrl).take(12)
@@ -343,6 +414,8 @@ class MediaExtractorEngine(
             candidates = resultList,
             statusMessage = when {
                 resultList.isNotEmpty() -> "Found ${resultList.size} media candidate(s)."
+                hasBlobStream && cleanBackend.isEmpty() ->
+                    "This player uses a MediaSource/blob stream that WebView cannot export directly. Configure your optional self-hosted yt-dlp backend in Settings for supported public links."
                 isSpa && cleanBackend.isEmpty() ->
                     "This site uses dynamic or protected streams that WebView cannot expose directly. Configure your optional self-hosted yt-dlp backend in Settings to analyze supported public links."
                 isSpa ->
@@ -350,9 +423,28 @@ class MediaExtractorEngine(
                 else ->
                     "No downloadable media found. Try playing the video first, then tap Detect again."
             },
-            isUnsupportedPlatform = isSpa && resultList.isEmpty(),
-            needsBackendHint = isSpa && cleanBackend.isEmpty(),
+            isUnsupportedPlatform = (isSpa || hasBlobStream) && resultList.isEmpty(),
+            needsBackendHint = (isSpa || hasBlobStream) && cleanBackend.isEmpty(),
         )
+    }
+
+    /**
+     * Attempts a single legitimate re-extraction from the original source page when
+     * a signed media URL returns HTTP 401/403/404/410.
+     */
+    suspend fun refreshExpiredUrl(
+        sourcePageUrl: String,
+        preferredResolution: String,
+        backendUrl: String,
+    ): String? {
+        if (!UrlAndFormatUtils.isSafeWebUrl(sourcePageUrl)) return null
+        val result = analyzeUrl(targetUrl = sourcePageUrl, backendUrl = backendUrl)
+        val candidates = result.candidates.flatMap { it.formats }.filter { !it.isDrmProtected && !it.requiresMuxing }
+        if (candidates.isEmpty()) return null
+        val matched = candidates.firstOrNull {
+            it.resolutionLabel.equals(preferredResolution, ignoreCase = true)
+        } ?: candidates.first()
+        return matched.url.takeIf { UrlAndFormatUtils.isSafeWebUrl(it) }
     }
 
     suspend fun fetchText(url: String, referer: String? = null, maxBytes: Int = 512_000): String? =
@@ -361,12 +453,7 @@ class MediaExtractorEngine(
                 val req = Request.Builder()
                     .url(url)
                     .get()
-                    .header("User-Agent", USER_AGENT)
-                    .apply {
-                        if (!referer.isNullOrBlank() && UrlAndFormatUtils.isSafeWebUrl(referer)) {
-                            header("Referer", referer)
-                        }
-                    }
+                    .apply { applyPermittedHeaders(this, url, referer) }
                     .build()
                 okHttpClient.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) return@withContext null
@@ -394,14 +481,18 @@ class MediaExtractorEngine(
     }
 
     companion object {
+        // Standard modern mobile Chrome User-Agent without bot-triggering custom suffix
         const val USER_AGENT =
-            "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36 KazisTube/1.0"
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
+            .cookieJar(WebViewCookieJar())
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
+            .retryOnConnectionFailure(true)
             .build()
     }
 }

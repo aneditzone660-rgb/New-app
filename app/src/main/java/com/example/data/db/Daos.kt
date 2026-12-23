@@ -22,6 +22,12 @@ interface DownloadDao {
     @Query("SELECT * FROM downloads WHERE id = :id LIMIT 1")
     suspend fun getById(id: Long): DownloadEntity?
 
+    @Query("SELECT * FROM downloads WHERE mediaUrl = :url AND status IN ('QUEUED', 'DOWNLOADING', 'PAUSED', 'COMPLETED') LIMIT 1")
+    suspend fun findDuplicateByUrl(url: String): DownloadEntity?
+
+    @Query("SELECT * FROM downloads WHERE sourcePageUrl = :pageUrl AND resolutionLabel = :resolution AND formatLabel = :format AND status IN ('QUEUED', 'DOWNLOADING', 'PAUSED') LIMIT 1")
+    suspend fun findActiveDuplicate(pageUrl: String, resolution: String, format: String): DownloadEntity?
+
     @Query("SELECT * FROM downloads WHERE status = 'QUEUED' ORDER BY createdAt ASC")
     suspend fun getQueued(): List<DownloadEntity>
 
@@ -54,20 +60,24 @@ interface DownloadDao {
     )
 
     @Query(
-        "UPDATE downloads SET status = :status, errorMessage = :error, " +
+        "UPDATE downloads SET status = :status, errorMessage = :error, lastHttpCode = :httpCode, " +
             "speedBytesPerSec = 0, etaSeconds = -1, updatedAt = :updatedAt WHERE id = :id"
     )
     suspend fun updateStatus(
         id: Long,
         status: String,
         error: String? = null,
+        httpCode: Int = 0,
         updatedAt: Long = System.currentTimeMillis(),
     )
+
+    @Query("UPDATE downloads SET mediaUrl = :newUrl, retryCount = retryCount + 1, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun refreshMediaUrl(id: Long, newUrl: String, updatedAt: Long = System.currentTimeMillis())
 
     @Query(
         "UPDATE downloads SET status = 'COMPLETED', filePath = :filePath, contentUri = :contentUri, " +
             "downloadedBytes = :finalBytes, totalBytes = :finalBytes, speedBytesPerSec = 0, etaSeconds = 0, " +
-            "errorMessage = NULL, completedAt = :now, updatedAt = :now WHERE id = :id"
+            "errorMessage = NULL, lastHttpCode = 200, completedAt = :now, updatedAt = :now WHERE id = :id"
     )
     suspend fun markCompleted(
         id: Long,
@@ -134,3 +144,80 @@ interface SettingsDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(settings: AppSettingsEntity)
 }
+
+@Dao
+interface WorkspaceDao {
+    // Gallery albums & favorites
+    @Query("SELECT * FROM gallery_albums ORDER BY createdAt DESC")
+    fun observeAlbums(): Flow<List<GalleryAlbumEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAlbum(album: GalleryAlbumEntity): Long
+
+    @Query("UPDATE gallery_albums SET name = :name WHERE id = :albumId")
+    suspend fun renameAlbum(albumId: Long, name: String)
+
+    @Query("DELETE FROM gallery_albums WHERE id = :albumId")
+    suspend fun deleteAlbum(albumId: Long)
+
+    @Query("SELECT * FROM gallery_album_items WHERE albumId = :albumId")
+    fun observeAlbumItems(albumId: Long): Flow<List<GalleryAlbumItemEntity>>
+
+    @Query("SELECT * FROM gallery_album_items")
+    fun observeAllAlbumItems(): Flow<List<GalleryAlbumItemEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun addItemToAlbum(item: GalleryAlbumItemEntity)
+
+    @Query("DELETE FROM gallery_album_items WHERE albumId = :albumId AND mediaUri = :uri")
+    suspend fun removeItemFromAlbum(albumId: Long, uri: String)
+
+    @Query("SELECT mediaUri FROM gallery_favorites")
+    fun observeFavoriteUris(): Flow<List<String>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun addFavorite(entity: GalleryFavoriteEntity)
+
+    @Query("DELETE FROM gallery_favorites WHERE mediaUri = :uri")
+    suspend fun removeFavorite(uri: String)
+
+    // Recently watched discovery videos
+    @Query("SELECT * FROM recently_watched ORDER BY watchedAt DESC LIMIT 30")
+    fun observeRecentlyWatched(): Flow<List<RecentlyWatchedEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertRecentlyWatched(item: RecentlyWatchedEntity)
+
+    @Query("DELETE FROM recently_watched")
+    suspend fun clearRecentlyWatched()
+
+    // Private Store vault metadata
+    @Query("SELECT * FROM vault_items ORDER BY importedAt DESC")
+    fun observeVaultItems(): Flow<List<VaultItemEntity>>
+
+    @Query("SELECT * FROM vault_items WHERE id = :id LIMIT 1")
+    suspend fun getVaultItemById(id: Long): VaultItemEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertVaultItem(entity: VaultItemEntity): Long
+
+    @Query("UPDATE vault_items SET displayName = :name WHERE id = :id")
+    suspend fun renameVaultItem(id: Long, name: String)
+
+    @Query("DELETE FROM vault_items WHERE id = :id")
+    suspend fun deleteVaultItemById(id: Long)
+
+    @Query("SELECT COALESCE(SUM(sizeBytes), 0) FROM vault_items")
+    fun observeVaultTotalSizeBytes(): Flow<Long>
+
+    // Saved SAF Folders
+    @Query("SELECT * FROM saved_folders ORDER BY addedAt DESC")
+    fun observeSavedFolders(): Flow<List<SavedFolderEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertSavedFolder(folder: SavedFolderEntity)
+
+    @Query("DELETE FROM saved_folders WHERE treeUri = :treeUri")
+    suspend fun deleteSavedFolder(treeUri: String)
+}
+

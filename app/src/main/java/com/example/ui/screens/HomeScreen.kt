@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -18,30 +19,34 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.Explore
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.TravelExplore
+import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -65,35 +70,47 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.db.DownloadEntity
 import com.example.data.db.DownloadStatus
+import com.example.data.db.RecentlyWatchedEntity
+import com.example.discovery.DiscoveredVideo
+import com.example.discovery.DiscoveryCategory
 import com.example.ui.components.DownloadItemCard
 import com.example.ui.components.KazisBadgePill
 import com.example.ui.components.KazisEmptyState
 import com.example.ui.theme.CyanContainer
 import com.example.ui.theme.CyanPulse
-
-private data class QuickSite(val label: String, val url: String, val icon: ImageVector)
-
-private val QUICK_SITES = listOf(
-    QuickSite("Google", "https://www.google.com", Icons.Rounded.Search),
-    QuickSite("YouTube", "https://m.youtube.com", Icons.Rounded.PlayArrow),
-    QuickSite("Vimeo", "https://vimeo.com", Icons.Rounded.Explore),
-    QuickSite("Archive", "https://archive.org/details/movies", Icons.Rounded.Public),
-)
+import com.example.ui.theme.EmeraldContainer
+import com.example.ui.theme.EmeraldSuccess
+import com.example.util.UrlAndFormatUtils
 
 @Composable
 fun HomeScreen(
     recentDownloads: List<DownloadEntity>,
+    recentlyWatched: List<RecentlyWatchedEntity>,
     activeCount: Int,
+    selectedCategory: DiscoveryCategory,
+    discoveryVideos: List<DiscoveredVideo>,
+    discoveryLoading: Boolean,
+    discoveryError: String?,
+    discoveryHasMore: Boolean,
+    discoveryActiveSources: List<String>,
+    onSelectCategory: (DiscoveryCategory) -> Unit,
+    onSearchVideos: (String) -> Unit,
+    onRefreshDiscovery: () -> Unit,
+    onLoadMoreDiscovery: () -> Unit,
+    onWatchDiscovered: (DiscoveredVideo) -> Unit,
+    onDownloadDiscovered: (DiscoveredVideo) -> Unit,
+    onOpenRecentlyWatched: (RecentlyWatchedEntity) -> Unit,
     onOpenUrlInBrowser: (String) -> Unit,
     onDetectDirectLink: (String) -> Unit,
     onOpenBrowserTab: () -> Unit,
     onOpenDownloads: () -> Unit,
-    onOpenBookmarks: () -> Unit,
-    onOpenHistory: () -> Unit,
-    onOpenSettings: () -> Unit,
+    onOpenGallery: () -> Unit,
+    onOpenFileManager: () -> Unit,
+    onOpenPrivateStore: () -> Unit,
     onPauseDownload: (Long) -> Unit,
     onResumeDownload: (Long) -> Unit,
     onCancelDownload: (Long) -> Unit,
@@ -110,11 +127,11 @@ fun HomeScreen(
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .widthIn(max = 680.dp),
+                .widthIn(max = 720.dp),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            // Hero Banner Card with generated abstract dark-violet wave art
+            // Premium Obsidian + Violet Hero Banner
             item {
                 Surface(
                     shape = MaterialTheme.shapes.large,
@@ -122,7 +139,7 @@ fun HomeScreen(
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Box(modifier = Modifier.fillMaxWidth().height(152.dp)) {
+                    Box(modifier = Modifier.fillMaxWidth().height(144.dp)) {
                         Image(
                             painter = painterResource(id = R.drawable.img_home_hero),
                             contentDescription = "KazisTube hero artwork",
@@ -143,7 +160,7 @@ fun HomeScreen(
                         Column(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .padding(20.dp),
+                                .padding(18.dp),
                             verticalArrangement = Arrangement.SpaceBetween,
                         ) {
                             Row(
@@ -157,7 +174,7 @@ fun HomeScreen(
                                 )
                                 if (activeCount > 0) {
                                     KazisBadgePill(
-                                        text = "$activeCount active",
+                                        text = "$activeCount downloading",
                                         containerColor = CyanContainer,
                                         contentColor = CyanPulse,
                                     )
@@ -166,12 +183,12 @@ fun HomeScreen(
                             Column {
                                 Text(
                                     text = "KazisTube",
-                                    style = MaterialTheme.typography.displaySmall,
+                                    style = MaterialTheme.typography.headlineLarge,
                                     color = Color.White,
                                 )
                                 Text(
-                                    text = "Browse smart. Detect video streams. Save offline.",
-                                    style = MaterialTheme.typography.bodyMedium,
+                                    text = "Discover free videos. Browse smart. Protect private files.",
+                                    style = MaterialTheme.typography.bodySmall,
                                     color = Color(0xFFD9D5EA),
                                 )
                             }
@@ -180,7 +197,7 @@ fun HomeScreen(
                 }
             }
 
-            // Search / Address & Paste-Detect Bar
+            // Video Search / Direct URL Detect Bar
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
@@ -188,18 +205,14 @@ fun HomeScreen(
                         onValueChange = { query = it },
                         placeholder = {
                             Text(
-                                "Search web or paste video URL…",
+                                "Search free videos or paste video URL…",
                                 style = MaterialTheme.typography.bodyMedium,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         },
                         leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Rounded.Search,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                            )
+                            Icon(Icons.Rounded.Search, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                         },
                         trailingIcon = {
                             IconButton(
@@ -209,10 +222,7 @@ fun HomeScreen(
                                 },
                                 modifier = Modifier.testTag("home_paste_button"),
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.ContentPaste,
-                                    contentDescription = "Paste link",
-                                )
+                                Icon(Icons.Rounded.ContentPaste, contentDescription = "Paste link")
                             }
                         },
                         singleLine = true,
@@ -223,10 +233,15 @@ fun HomeScreen(
                             focusedBorderColor = MaterialTheme.colorScheme.primary,
                             unfocusedBorderColor = MaterialTheme.colorScheme.outline,
                         ),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                         keyboardActions = KeyboardActions(
-                            onGo = {
-                                if (query.isNotBlank()) onOpenUrlInBrowser(query)
+                            onSearch = {
+                                val trimmed = query.trim()
+                                if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) {
+                                    onDetectDirectLink(trimmed)
+                                } else if (trimmed.isNotBlank()) {
+                                    onSearchVideos(trimmed)
+                                }
                             }
                         ),
                         modifier = Modifier
@@ -240,18 +255,27 @@ fun HomeScreen(
                     ) {
                         Button(
                             onClick = {
-                                if (query.isBlank()) onOpenBrowserTab()
-                                else onOpenUrlInBrowser(query)
+                                val trimmed = query.trim()
+                                if (trimmed.isBlank()) onOpenBrowserTab()
+                                else if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) {
+                                    onOpenUrlInBrowser(trimmed)
+                                } else {
+                                    onSearchVideos(trimmed)
+                                }
                             },
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier
                                 .weight(1f)
                                 .height(48.dp)
-                                .testTag("home_browse_button"),
+                                .testTag("home_search_button"),
                         ) {
-                            Icon(Icons.Rounded.TravelExplore, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text("Open Browser", maxLines = 1)
+                            Icon(
+                                if (query.isBlank()) Icons.Rounded.TravelExplore else Icons.Rounded.Search,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (query.isBlank()) "Open Browser" else "Search", maxLines = 1)
                         }
                         FilledTonalButton(
                             onClick = {
@@ -266,24 +290,61 @@ fun HomeScreen(
                                 }
                             },
                             shape = RoundedCornerShape(14.dp),
-                            colors = ButtonDefaults.filledTonalButtonColors(
-                                containerColor = MaterialTheme.colorScheme.primaryContainer,
-                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                            ),
                             modifier = Modifier
                                 .weight(1f)
                                 .height(48.dp)
                                 .testTag("home_detect_button"),
                         ) {
                             Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
+                            Spacer(Modifier.width(6.dp))
                             Text("Detect Link", maxLines = 1)
                         }
                     }
                 }
             }
 
-            // Active Download Status Banner
+            // Quick Access 4-tile Hub: Browser, Gallery, File Manager, Private Store
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    QuickHubTile(
+                        label = "Browser",
+                        icon = Icons.Rounded.Language,
+                        accent = MaterialTheme.colorScheme.primary,
+                        onClick = onOpenBrowserTab,
+                        modifier = Modifier.weight(1f),
+                        testTag = "home_tile_browser",
+                    )
+                    QuickHubTile(
+                        label = "Gallery",
+                        icon = Icons.Rounded.PhotoLibrary,
+                        accent = CyanPulse,
+                        onClick = onOpenGallery,
+                        modifier = Modifier.weight(1f),
+                        testTag = "home_tile_gallery",
+                    )
+                    QuickHubTile(
+                        label = "Files",
+                        icon = Icons.Rounded.FolderOpen,
+                        accent = EmeraldSuccess,
+                        onClick = onOpenFileManager,
+                        modifier = Modifier.weight(1f),
+                        testTag = "home_tile_files",
+                    )
+                    QuickHubTile(
+                        label = "Private Vault",
+                        icon = Icons.Rounded.Lock,
+                        accent = Color(0xFFF59E0B),
+                        onClick = onOpenPrivateStore,
+                        modifier = Modifier.weight(1f),
+                        testTag = "home_tile_vault",
+                    )
+                }
+            }
+
+            // Active Download Banner
             if (activeCount > 0) {
                 item {
                     val activePreview = recentDownloads.firstOrNull {
@@ -306,7 +367,7 @@ fun HomeScreen(
                             Spacer(Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "$activeCount download(s) in progress",
+                                    text = "$activeCount active download(s)",
                                     style = MaterialTheme.typography.titleSmall,
                                     color = CyanPulse,
                                 )
@@ -314,7 +375,6 @@ fun HomeScreen(
                                     Text(
                                         text = activePreview.title,
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurface,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
@@ -326,55 +386,76 @@ fun HomeScreen(
                 }
             }
 
-            // Quick Launch Browser Sites
-            item {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = "Quick Launch",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        QUICK_SITES.forEach { site ->
-                            Surface(
-                                shape = MaterialTheme.shapes.medium,
-                                color = MaterialTheme.colorScheme.surfaceContainer,
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(MaterialTheme.shapes.medium)
-                                    .clickable { onOpenUrlInBrowser(site.url) }
-                                    .testTag("quick_site_${site.label.lowercase()}"),
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(vertical = 12.dp, horizontal = 4.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+            // Recently Watched Strip
+            if (recentlyWatched.isNotEmpty()) {
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(Icons.Rounded.History, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+                            Text("Recently Watched", style = MaterialTheme.typography.titleMedium)
+                        }
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            items(recentlyWatched.take(10), key = { it.videoId }) { item ->
+                                Surface(
+                                    shape = MaterialTheme.shapes.medium,
+                                    color = MaterialTheme.colorScheme.surfaceContainer,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                    modifier = Modifier
+                                        .width(164.dp)
+                                        .clip(MaterialTheme.shapes.medium)
+                                        .clickable { onOpenRecentlyWatched(item) },
                                 ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(38.dp)
-                                            .clip(CircleShape)
-                                            .background(MaterialTheme.colorScheme.primaryContainer),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Icon(
-                                            imageVector = site.icon,
-                                            contentDescription = site.label,
-                                            tint = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.size(20.dp),
-                                        )
+                                    Column {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(92.dp)
+                                                .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            if (item.thumbnailUrl.isNotBlank()) {
+                                                AsyncImage(
+                                                    model = item.thumbnailUrl,
+                                                    contentDescription = item.title,
+                                                    contentScale = ContentScale.Crop,
+                                                    modifier = Modifier.fillMaxSize(),
+                                                )
+                                            } else {
+                                                Icon(Icons.Rounded.VideoLibrary, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                            }
+                                            if (item.durationLabel.isNotBlank()) {
+                                                Surface(
+                                                    color = Color.Black.copy(alpha = 0.72f),
+                                                    shape = RoundedCornerShape(4.dp),
+                                                    modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp),
+                                                ) {
+                                                    Text(
+                                                        item.durationLabel,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = Color.White,
+                                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        Column(modifier = Modifier.padding(8.dp)) {
+                                            Text(
+                                                item.title,
+                                                style = MaterialTheme.typography.labelLarge,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            Text(
+                                                item.sourceName,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                            )
+                                        }
                                     }
-                                    Text(
-                                        text = site.label,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
                                 }
                             }
                         }
@@ -382,65 +463,19 @@ fun HomeScreen(
                 }
             }
 
-            // Popular Actions Grid
-            item {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = "Workspace",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
+            // Recent Downloads
+            if (recentDownloads.isNotEmpty()) {
+                item {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        ActionTile("Bookmarks", Icons.Rounded.Bookmark, onOpenBookmarks, Modifier.weight(1f))
-                        ActionTile("History", Icons.Rounded.History, onOpenHistory, Modifier.weight(1f))
-                        ActionTile("Downloads", Icons.Rounded.Download, onOpenDownloads, Modifier.weight(1f))
-                        ActionTile("Settings", Icons.Rounded.Settings, onOpenSettings, Modifier.weight(1f))
+                        Text("Recent Downloads", style = MaterialTheme.typography.titleMedium)
+                        TextButton(onClick = onOpenDownloads) { Text("See all") }
                     }
                 }
-            }
-
-            // Recent Downloads
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "Recent Downloads",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    if (recentDownloads.isNotEmpty()) {
-                        TextButton(onClick = onOpenDownloads) {
-                            Text("See all")
-                        }
-                    }
-                }
-            }
-
-            if (recentDownloads.isEmpty()) {
-                item {
-                    Surface(
-                        shape = MaterialTheme.shapes.medium,
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        KazisEmptyState(
-                            icon = Icons.Rounded.Language,
-                            title = "Ready to detect media",
-                            body = "Open the KazisTube browser or paste a direct MP4, WebM, MP3, or HLS link above.",
-                            actionLabel = "Launch Browser",
-                            onAction = onOpenBrowserTab,
-                        )
-                    }
-                }
-            } else {
-                items(recentDownloads.take(4), key = { it.id }) { entity ->
+                items(recentDownloads.take(2), key = { "dl_${it.id}" }) { entity ->
                     DownloadItemCard(
                         item = entity,
                         onPause = { onPauseDownload(entity.id) },
@@ -454,16 +489,115 @@ fun HomeScreen(
                 }
             }
 
+            // Free Video Discovery Header + Category Chips
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Discover Free Videos", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = if (discoveryActiveSources.isNotEmpty()) {
+                                    "Sources: ${discoveryActiveSources.joinToString(" • ")}"
+                                } else {
+                                    "Public domain & openly licensed feeds"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        IconButton(onClick = onRefreshDiscovery, modifier = Modifier.testTag("home_refresh_discovery")) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = "Refresh discovery feed")
+                        }
+                    }
+
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(DiscoveryCategory.entries, key = { it.name }) { cat ->
+                            FilterChip(
+                                selected = selectedCategory == cat,
+                                onClick = {
+                                    query = ""
+                                    onSelectCategory(cat)
+                                },
+                                label = { Text(cat.label) },
+                                modifier = Modifier.testTag("category_chip_${cat.name.lowercase()}"),
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Discovery Feed States
+            if (discoveryLoading && discoveryVideos.isEmpty()) {
+                item {
+                    Box(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 32.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                    }
+                }
+            } else if (discoveryError != null && discoveryVideos.isEmpty()) {
+                item {
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        KazisEmptyState(
+                            icon = Icons.Rounded.VideoLibrary,
+                            title = "Could not load discovery feed",
+                            body = discoveryError,
+                            actionLabel = "Retry",
+                            onAction = onRefreshDiscovery,
+                        )
+                    }
+                }
+            } else {
+                items(discoveryVideos, key = { it.id }) { video ->
+                    DiscoveryVideoCard(
+                        video = video,
+                        onWatch = { onWatchDiscovered(video) },
+                        onDownload = { onDownloadDiscovered(video) },
+                    )
+                }
+
+                if (discoveryHasMore) {
+                    item {
+                        Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            OutlinedButton(
+                                onClick = onLoadMoreDiscovery,
+                                enabled = !discoveryLoading,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth().height(48.dp).testTag("discovery_load_more_button"),
+                            ) {
+                                if (discoveryLoading) {
+                                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                    Spacer(Modifier.width(8.dp))
+                                }
+                                Text(if (discoveryLoading) "Loading more…" else "Load More Videos")
+                            }
+                        }
+                    }
+                }
+            }
+
             item { Spacer(Modifier.height(16.dp)) }
         }
     }
 }
 
 @Composable
-private fun ActionTile(
+private fun QuickHubTile(
     label: String,
     icon: ImageVector,
+    accent: Color,
     onClick: () -> Unit,
+    testTag: String,
     modifier: Modifier = Modifier,
 ) {
     Surface(
@@ -473,27 +607,159 @@ private fun ActionTile(
         modifier = modifier
             .clip(MaterialTheme.shapes.medium)
             .clickable(onClick = onClick)
-            .testTag("home_action_${label.lowercase()}"),
+            .testTag(testTag),
     ) {
         Column(
-            modifier = Modifier.padding(vertical = 14.dp, horizontal = 6.dp),
+            modifier = Modifier.padding(vertical = 12.dp, horizontal = 4.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = label,
-                tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                modifier = Modifier.size(22.dp),
-            )
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(accent.copy(alpha = 0.16f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(icon, contentDescription = label, tint = accent, modifier = Modifier.size(20.dp))
+            }
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
                 softWrap = false,
                 overflow = TextOverflow.Ellipsis,
             )
+        }
+    }
+}
+
+@Composable
+private fun DiscoveryVideoCard(
+    video: DiscoveredVideo,
+    onWatch: () -> Unit,
+    onDownload: () -> Unit,
+) {
+    Surface(
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(MaterialTheme.shapes.medium)
+            .clickable(onClick = onWatch),
+    ) {
+        Column {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(16f / 9f)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (video.thumbnailUrl.isNotBlank()) {
+                    AsyncImage(
+                        model = video.thumbnailUrl,
+                        contentDescription = video.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    Icon(
+                        Icons.Rounded.PlayArrow,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(40.dp),
+                    )
+                }
+
+                // Source attribution badge
+                Surface(
+                    color = Color.Black.copy(alpha = 0.72f),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.align(Alignment.TopStart).padding(10.dp),
+                ) {
+                    Text(
+                        text = video.source.label,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
+
+                // Duration badge
+                UrlAndFormatUtils.formatDuration(video.durationSeconds.takeIf { it > 0 })?.let { dur ->
+                    Surface(
+                        color = Color.Black.copy(alpha = 0.78f),
+                        shape = RoundedCornerShape(6.dp),
+                        modifier = Modifier.align(Alignment.BottomEnd).padding(10.dp),
+                    ) {
+                        Text(
+                            text = dur,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+            }
+
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = video.title,
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    KazisBadgePill(
+                        text = video.licenseInfo.take(28),
+                        containerColor = if (video.isDirectlyDownloadable) EmeraldContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                        contentColor = if (video.isDirectlyDownloadable) EmeraldSuccess else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (video.description.isNotBlank()) {
+                    Text(
+                        text = video.description,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FilledTonalButton(
+                        onClick = onWatch,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f).height(44.dp),
+                    ) {
+                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Watch", maxLines = 1)
+                    }
+                    if (video.isDirectlyDownloadable) {
+                        Button(
+                            onClick = onDownload,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f).height(44.dp),
+                        ) {
+                            Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Download", maxLines = 1)
+                        }
+                    }
+                }
+            }
         }
     }
 }

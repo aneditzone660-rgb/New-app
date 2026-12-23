@@ -1,9 +1,17 @@
 package com.example.ui.screens
 
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,7 +27,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Bookmark
@@ -31,16 +41,21 @@ import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Security
-import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
@@ -57,10 +72,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import com.example.BuildConfig
 import com.example.R
 import com.example.data.db.AppSettingsEntity
@@ -68,123 +87,25 @@ import com.example.data.db.BookmarkEntity
 import com.example.data.db.DownloadLocation
 import com.example.data.db.HistoryEntity
 import com.example.data.db.SearchEngine
+import com.example.gallery.GallerySortMode
+import com.example.gallery.MediaStoreGalleryLoader
 import com.example.ui.BackendTestState
-import com.example.ui.LibrarySubScreen
+import com.example.ui.DecryptedDiscoveryKeys
+import com.example.ui.StorageStats
 import com.example.ui.components.ConfirmDeleteDialog
 import com.example.ui.components.KazisBadgePill
 import com.example.ui.components.KazisEmptyState
+import com.example.ui.theme.AmberContainer
+import com.example.ui.theme.AmberPaused
+import com.example.ui.theme.EmeraldContainer
 import com.example.ui.theme.EmeraldSuccess
 import com.example.ui.theme.RoseError
 import com.example.ui.theme.ThemeMode
+import com.example.util.UrlAndFormatUtils
+import com.example.vault.VaultCryptoManager
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-
-@Composable
-fun LibraryHubScreen(
-    bookmarksCount: Int,
-    historyCount: Int,
-    onNavigate: (LibrarySubScreen) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .widthIn(max = 680.dp),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            item {
-                Column(modifier = Modifier.padding(bottom = 6.dp)) {
-                    Text("Library", style = MaterialTheme.typography.headlineMedium)
-                    Text(
-                        "Bookmarks, browsing history, engine settings & info",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-            item {
-                HubRowCard(
-                    title = "Bookmarks",
-                    subtitle = "$bookmarksCount saved site(s)",
-                    icon = Icons.Rounded.Bookmark,
-                    onClick = { onNavigate(LibrarySubScreen.BOOKMARKS) },
-                    testTag = "library_bookmarks_card",
-                )
-            }
-            item {
-                HubRowCard(
-                    title = "Browsing History",
-                    subtitle = "$historyCount recent visit(s)",
-                    icon = Icons.Rounded.History,
-                    onClick = { onNavigate(LibrarySubScreen.HISTORY) },
-                    testTag = "library_history_card",
-                )
-            }
-            item {
-                HubRowCard(
-                    title = "Settings",
-                    subtitle = "Detection, storage, search engine & optional yt-dlp backend",
-                    icon = Icons.Rounded.Settings,
-                    onClick = { onNavigate(LibrarySubScreen.SETTINGS) },
-                    testTag = "library_settings_card",
-                )
-            }
-            item {
-                HubRowCard(
-                    title = "About KazisTube",
-                    subtitle = "KazisTube by KazisMods • v${BuildConfig.VERSION_NAME}",
-                    icon = Icons.Rounded.Info,
-                    onClick = { onNavigate(LibrarySubScreen.ABOUT) },
-                    testTag = "library_about_card",
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun HubRowCard(
-    title: String,
-    subtitle: String,
-    icon: ImageVector,
-    onClick: () -> Unit,
-    testTag: String,
-) {
-    Surface(
-        shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(MaterialTheme.shapes.medium)
-            .clickable(onClick = onClick)
-            .testTag(testTag),
-    ) {
-        Row(
-            modifier = Modifier.padding(16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = MaterialTheme.colorScheme.primaryContainer,
-                modifier = Modifier.size(44.dp),
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                }
-            }
-            Spacer(Modifier.width(14.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(title, style = MaterialTheme.typography.titleMedium)
-                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-    }
-}
 
 @Composable
 fun SubScreenTopBar(
@@ -358,187 +279,550 @@ fun BrowsingHistoryScreen(
 @Composable
 fun SettingsScreen(
     settings: AppSettingsEntity,
+    storageStats: StorageStats,
     backendTestState: BackendTestState,
-    onBack: () -> Unit,
+    vaultCrypto: VaultCryptoManager,
+    isVaultUnlocked: Boolean,
+    bookmarksCount: Int,
+    historyCount: Int,
+    decryptedKeys: DecryptedDiscoveryKeys,
     onUpdateSettings: ((AppSettingsEntity) -> AppSettingsEntity) -> Unit,
     onSetTheme: (ThemeMode) -> Unit,
     onSetSearchEngine: (SearchEngine) -> Unit,
+    onSaveDiscoveryKeys: (pexels: String, pixabay: String, youtube: String) -> Unit,
     onTestBackend: (String) -> Unit,
+    onLockVaultNow: () -> Unit,
     onClearCache: () -> Unit,
+    onOpenBookmarks: () -> Unit,
+    onOpenHistory: () -> Unit,
+    onOpenFileManager: () -> Unit,
+    onOpenPrivateStore: () -> Unit,
+    onOpenAbout: () -> Unit,
+    onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    BackHandler(onBack = onBack)
+    val context = LocalContext.current
     var backendUrlInput by remember(settings.extractorBackendUrl) {
         mutableStateOf(settings.extractorBackendUrl)
     }
+    var pexelsKey by remember(decryptedKeys.pexels) { mutableStateOf(decryptedKeys.pexels) }
+    var pixabayKey by remember(decryptedKeys.pixabay) { mutableStateOf(decryptedKeys.pixabay) }
+    var youtubeKey by remember(decryptedKeys.youtube) { mutableStateOf(decryptedKeys.youtube) }
+    var showChangePinDialog by remember { mutableStateOf(false) }
+
     val currentTheme = runCatching { ThemeMode.valueOf(settings.themeMode) }.getOrDefault(ThemeMode.DARK)
+    val currentGallerySort = runCatching { GallerySortMode.valueOf(settings.gallerySortMode) }.getOrDefault(GallerySortMode.NEWEST)
+
+    val notifGranted = remember(context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        } else true
+    }
+    val mediaGranted = remember(context) { MediaStoreGalleryLoader.hasGalleryPermission(context) }
 
     Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-        Column(modifier = Modifier.fillMaxSize().widthIn(max = 680.dp)) {
-            SubScreenTopBar(title = "Settings", onBack = onBack)
+        LazyColumn(
+            modifier = Modifier.fillMaxSize().widthIn(max = 680.dp),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            item {
+                Column(modifier = Modifier.padding(bottom = 4.dp)) {
+                    Text("Settings", style = MaterialTheme.typography.headlineMedium)
+                    Text(
+                        "Appearance, browser, downloads, gallery, vault security & integrations",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
 
-            LazyColumn(
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
-            ) {
-                // Appearance
-                item {
-                    SettingsSectionCard(title = "Appearance") {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            ThemeMode.entries.forEach { mode ->
-                                FilterChip(
-                                    selected = currentTheme == mode,
-                                    onClick = { onSetTheme(mode) },
-                                    label = { Text(mode.name.lowercase().replaceFirstChar { it.uppercase() }) },
-                                )
-                            }
+            // Quick Library Links
+            item {
+                SettingsSectionCard(title = "Library & Shortcuts") {
+                    NavRowItem("Bookmarks", "$bookmarksCount saved site(s)", Icons.Rounded.Bookmark, onOpenBookmarks)
+                    NavRowItem("Browsing History", "$historyCount recent visit(s)", Icons.Rounded.History, onOpenHistory)
+                    NavRowItem("File Manager (SAF)", "Manage user-granted folders", Icons.Rounded.Storage, onOpenFileManager)
+                    NavRowItem("Private Store", if (isVaultUnlocked) "Unlocked — tap to open" else "Locked & encrypted", Icons.Rounded.Lock, onOpenPrivateStore)
+                }
+            }
+
+            // 1. Appearance
+            item {
+                SettingsSectionCard(title = "Appearance") {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ThemeMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = currentTheme == mode,
+                                onClick = { onSetTheme(mode) },
+                                label = { Text(mode.name.lowercase().replaceFirstChar { it.uppercase() }) },
+                            )
                         }
                     }
                 }
+            }
 
-                // Browser & Detection
-                item {
-                    SettingsSectionCard(title = "Browser & Media Detection") {
-                        ToggleRow(
-                            title = "Automatic Video Detection",
-                            subtitle = "Monitor HTML5 video tags and media requests while browsing",
-                            checked = settings.autoDetectMedia,
-                            onCheckedChange = { enabled -> onUpdateSettings { it.copy(autoDetectMedia = enabled) } },
-                        )
-                        ToggleRow(
-                            title = "Desktop Mode by Default",
-                            subtitle = "Request desktop layouts for newly opened tabs",
-                            checked = settings.desktopModeDefault,
-                            onCheckedChange = { enabled -> onUpdateSettings { it.copy(desktopModeDefault = enabled) } },
-                        )
-                        Text("Default Search Engine", style = MaterialTheme.typography.titleSmall)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            SearchEngine.entries.forEach { engine ->
-                                FilterChip(
-                                    selected = settings.searchEngineEnum == engine,
-                                    onClick = { onSetSearchEngine(engine) },
-                                    label = { Text(engine.label) },
-                                )
-                            }
+            // 2. Browser Settings
+            item {
+                SettingsSectionCard(title = "Browser & Media Detection") {
+                    ToggleRow(
+                        title = "Automatic Video Detection",
+                        subtitle = "Monitor HTML5 video elements and media streams while browsing",
+                        checked = settings.autoDetectMedia,
+                        onCheckedChange = { enabled -> onUpdateSettings { it.copy(autoDetectMedia = enabled) } },
+                    )
+                    ToggleRow(
+                        title = "Desktop Mode by Default",
+                        subtitle = "Request desktop layouts for newly opened tabs",
+                        checked = settings.desktopModeDefault,
+                        onCheckedChange = { enabled -> onUpdateSettings { it.copy(desktopModeDefault = enabled) } },
+                    )
+                    Text("Default Search Engine", style = MaterialTheme.typography.titleSmall)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        SearchEngine.entries.forEach { engine ->
+                            FilterChip(
+                                selected = settings.searchEngineEnum == engine,
+                                onClick = { onSetSearchEngine(engine) },
+                                label = { Text(engine.label) },
+                            )
                         }
                     }
                 }
+            }
 
-                // Download Engine
-                item {
-                    SettingsSectionCard(title = "Download Manager") {
-                        ToggleRow(
-                            title = "Wi-Fi Only Downloads",
-                            subtitle = "Prevent new downloads over mobile data",
-                            checked = settings.wifiOnly,
-                            onCheckedChange = { enabled -> onUpdateSettings { it.copy(wifiOnly = enabled) } },
-                        )
+            // 3. Download Settings + 4. Default Download Location
+            item {
+                SettingsSectionCard(title = "Downloads & Default Location") {
+                    ToggleRow(
+                        title = "Wi-Fi Only Downloads",
+                        subtitle = "Prevent new downloads over mobile data",
+                        checked = settings.wifiOnly,
+                        onCheckedChange = { enabled -> onUpdateSettings { it.copy(wifiOnly = enabled) } },
+                    )
+                    Text(
+                        "Max Concurrent Downloads: ${settings.maxConcurrentDownloads}",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    Slider(
+                        value = settings.maxConcurrentDownloads.toFloat(),
+                        onValueChange = { v ->
+                            onUpdateSettings { it.copy(maxConcurrentDownloads = v.toInt().coerceIn(1, 3)) }
+                        },
+                        valueRange = 1f..3f,
+                        steps = 1,
+                    )
+                    Text("Default Storage Location", style = MaterialTheme.typography.titleSmall)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        DownloadLocation.entries.forEach { loc ->
+                            FilterChip(
+                                selected = settings.defaultLocationEnum == loc,
+                                onClick = { onUpdateSettings { it.copy(defaultDownloadLocation = loc.name) } },
+                                label = {
+                                    Text(
+                                        when (loc) {
+                                            DownloadLocation.PUBLIC_DOWNLOADS -> "Downloads"
+                                            DownloadLocation.APP_PRIVATE -> "Private"
+                                            DownloadLocation.SAF_TREE -> "Custom Folder"
+                                        }
+                                    )
+                                },
+                            )
+                        }
+                    }
+                    if (settings.defaultTreeUri.isNotBlank()) {
                         Text(
-                            "Max Concurrent Downloads: ${settings.maxConcurrentDownloads}",
-                            style = MaterialTheme.typography.titleSmall,
-                        )
-                        Slider(
-                            value = settings.maxConcurrentDownloads.toFloat(),
-                            onValueChange = { v ->
-                                onUpdateSettings { it.copy(maxConcurrentDownloads = v.toInt().coerceIn(1, 3)) }
-                            },
-                            valueRange = 1f..3f,
-                            steps = 1,
-                        )
-                        Text("Default Storage Location", style = MaterialTheme.typography.titleSmall)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            DownloadLocation.entries.forEach { loc ->
-                                FilterChip(
-                                    selected = settings.defaultLocationEnum == loc,
-                                    onClick = { onUpdateSettings { it.copy(defaultDownloadLocation = loc.name) } },
-                                    label = { Text(if (loc == DownloadLocation.PUBLIC_DOWNLOADS) "Downloads" else "Private") },
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // Optional Self-Hosted yt-dlp Backend
-                item {
-                    SettingsSectionCard(title = "Optional Self-Hosted Extractor (yt-dlp)") {
-                        Text(
-                            "Direct MP4, WebM, audio, and VOD HLS streams work fully on-device. For protected/dynamic sites (like YouTube, TikTok, Instagram), you can connect your own self-hosted yt-dlp server (see /backend in source repo). Zero paid API keys required.",
+                            text = "Custom SAF folder configured. Manage or change it from File Manager.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        OutlinedTextField(
-                            value = backendUrlInput,
-                            onValueChange = { backendUrlInput = it },
-                            label = { Text("Self-hosted backend URL") },
-                            placeholder = { Text("https://ytdlp.yourdomain.com") },
-                            singleLine = true,
-                            leadingIcon = { Icon(Icons.Rounded.CloudSync, contentDescription = null) },
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("settings_backend_url_input"),
+                    }
+                }
+            }
+
+            // 5. Notifications
+            item {
+                SettingsSectionCard(title = "Notifications") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Download Notifications", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                if (notifGranted) "Allowed — progress & completion alerts enabled"
+                                else "Disabled — enable in Android Settings",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        KazisBadgePill(
+                            text = if (notifGranted) "Active" else "Off",
+                            containerColor = if (notifGranted) EmeraldContainer else AmberContainer,
+                            contentColor = if (notifGranted) EmeraldSuccess else AmberPaused,
                         )
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                    }
+                    OutlinedButton(
+                        onClick = { openNotificationSettings(context) },
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Icon(Icons.Rounded.Notifications, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("System Notification Settings")
+                    }
+                }
+            }
+
+            // 6. Gallery Settings
+            item {
+                SettingsSectionCard(title = "Gallery") {
+                    Text("Default Sort Order", style = MaterialTheme.typography.titleSmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        GallerySortMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = currentGallerySort == mode,
+                                onClick = { onUpdateSettings { it.copy(gallerySortMode = mode.name) } },
+                                label = { Text(mode.label) },
+                            )
+                        }
+                    }
+                    Text(
+                        "Private Store vault files are always excluded from the Gallery.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            // 7. Private Store Security
+            item {
+                SettingsSectionCard(title = "Private Store Security") {
+                    Text(
+                        text = if (vaultCrypto.isPinConfigured()) {
+                            "PIN protection active (salted PBKDF2 hash). Files encrypted with Android Keystore AES-256-GCM."
+                        } else {
+                            "No vault PIN configured yet. Set a PIN below or when opening Private Store."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    ToggleRow(
+                        title = "Biometric Unlock",
+                        subtitle = "Allow fingerprint/face unlock alongside your vault PIN",
+                        checked = settings.biometricEnabled,
+                        onCheckedChange = { enabled -> onUpdateSettings { it.copy(biometricEnabled = enabled) } },
+                    )
+                    Text("Auto-Lock Timeout", style = MaterialTheme.typography.titleSmall)
+                    val timeouts = listOf(0 to "Immediate", 30 to "30s", 60 to "1 min", 300 to "5 min")
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        timeouts.forEach { (sec, label) ->
+                            FilterChip(
+                                selected = settings.autoLockTimeoutSec == sec,
+                                onClick = { onUpdateSettings { it.copy(autoLockTimeoutSec = sec) } },
+                                label = { Text(label) },
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { showChangePinDialog = true },
+                            shape = RoundedCornerShape(12.dp),
                         ) {
-                            Button(
+                            Text(if (vaultCrypto.isPinConfigured()) "Change PIN" else "Set PIN")
+                        }
+                        if (isVaultUnlocked) {
+                            OutlinedButton(
                                 onClick = {
-                                    onUpdateSettings { it.copy(extractorBackendUrl = backendUrlInput.trim()) }
-                                    if (backendUrlInput.isNotBlank()) onTestBackend(backendUrlInput.trim())
+                                    onLockVaultNow()
+                                    onShowMessage("Private Store locked")
                                 },
                                 shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.testTag("settings_save_backend_button"),
                             ) {
-                                Text("Save & Test")
-                            }
-                            if (backendUrlInput.isNotBlank()) {
-                                TextButton(onClick = {
-                                    backendUrlInput = ""
-                                    onUpdateSettings { it.copy(extractorBackendUrl = "") }
-                                }) {
-                                    Text("Clear")
-                                }
-                            }
-                        }
-                        when (backendTestState) {
-                            BackendTestState.Idle -> Unit
-                            BackendTestState.Testing -> Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                                Text("Testing connection…", style = MaterialTheme.typography.bodySmall)
-                            }
-                            is BackendTestState.Success -> Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = EmeraldSuccess, modifier = Modifier.size(16.dp))
-                                Text(backendTestState.message, style = MaterialTheme.typography.bodySmall, color = EmeraldSuccess)
-                            }
-                            is BackendTestState.Error -> Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Icon(Icons.Rounded.ErrorOutline, contentDescription = null, tint = RoseError, modifier = Modifier.size(16.dp))
-                                Text(backendTestState.message, style = MaterialTheme.typography.bodySmall, color = RoseError)
+                                Text("Lock Now")
                             }
                         }
                     }
                 }
-
-                // Storage maintenance
-                item {
-                    SettingsSectionCard(title = "Maintenance") {
-                        TextButton(onClick = onClearCache) {
-                            Text("Clear WebView Cache & Temporary Data")
-                        }
-                    }
-                }
-                item { Spacer(Modifier.height(20.dp)) }
             }
+
+            // 8. App Permissions
+            item {
+                SettingsSectionCard(title = "App Permissions") {
+                    PermissionRow("Photos & Videos", mediaGranted)
+                    PermissionRow("Notifications", notifGranted)
+                    OutlinedButton(
+                        onClick = { openAppDetailsSettings(context) },
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Text("Manage in Android Settings")
+                    }
+                }
+            }
+
+            // 9. Storage Information
+            item {
+                SettingsSectionCard(title = "Storage Information") {
+                    StorageStatRow("Available Device Space", UrlAndFormatUtils.formatBytes(storageStats.freeDeviceBytes))
+                    StorageStatRow("App Downloads Folder", UrlAndFormatUtils.formatBytes(storageStats.downloadsBytes))
+                    StorageStatRow("Private Store (Encrypted)", UrlAndFormatUtils.formatBytes(storageStats.vaultEncryptedBytes))
+                    StorageStatRow("Browser & Temp Cache", UrlAndFormatUtils.formatBytes(storageStats.cacheBytes))
+                    TextButton(onClick = onClearCache) {
+                        Text("Clear WebView Cache & Temporary Files")
+                    }
+                }
+            }
+
+            // Optional Free Discovery API Keys (Keystore Encrypted)
+            item {
+                SettingsSectionCard(title = "Optional Free Video Discovery Keys") {
+                    Text(
+                        "Internet Archive and Wikimedia Commons work out-of-the-box with NO API key. Optional keys below are encrypted locally with Android Keystore before saving.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = pexelsKey,
+                        onValueChange = { pexelsKey = it },
+                        label = { Text("Pexels API Key (optional)") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        leadingIcon = { Icon(Icons.Rounded.Key, contentDescription = null) },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = pixabayKey,
+                        onValueChange = { pixabayKey = it },
+                        label = { Text("Pixabay API Key (optional)") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        leadingIcon = { Icon(Icons.Rounded.Key, contentDescription = null) },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = youtubeKey,
+                        onValueChange = { youtubeKey = it },
+                        label = { Text("YouTube Data API v3 Key (optional)") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        leadingIcon = { Icon(Icons.Rounded.Key, contentDescription = null) },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Button(
+                        onClick = { onSaveDiscoveryKeys(pexelsKey, pixabayKey, youtubeKey) },
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Text("Save Encrypted Keys")
+                    }
+                }
+            }
+
+            // Optional Self-Hosted yt-dlp Backend
+            item {
+                SettingsSectionCard(title = "Optional Self-Hosted Extractor (yt-dlp)") {
+                    Text(
+                        "Direct MP4, WebM, audio, and VOD HLS streams work on-device. For protected/dynamic sites, optionally connect your own self-hosted yt-dlp server (see /backend).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = backendUrlInput,
+                        onValueChange = { backendUrlInput = it },
+                        label = { Text("Self-hosted backend URL") },
+                        placeholder = { Text("https://ytdlp.yourdomain.com") },
+                        singleLine = true,
+                        leadingIcon = { Icon(Icons.Rounded.CloudSync, contentDescription = null) },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_backend_url_input"),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Button(
+                            onClick = {
+                                onUpdateSettings { it.copy(extractorBackendUrl = backendUrlInput.trim()) }
+                                if (backendUrlInput.isNotBlank()) onTestBackend(backendUrlInput.trim())
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.testTag("settings_save_backend_button"),
+                        ) {
+                            Text("Save & Test")
+                        }
+                        if (backendUrlInput.isNotBlank()) {
+                            TextButton(onClick = {
+                                backendUrlInput = ""
+                                onUpdateSettings { it.copy(extractorBackendUrl = "") }
+                            }) {
+                                Text("Clear")
+                            }
+                        }
+                    }
+                    when (backendTestState) {
+                        BackendTestState.Idle -> Unit
+                        BackendTestState.Testing -> Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Text("Testing connection…", style = MaterialTheme.typography.bodySmall)
+                        }
+                        is BackendTestState.Success -> Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = EmeraldSuccess, modifier = Modifier.size(16.dp))
+                            Text(backendTestState.message, style = MaterialTheme.typography.bodySmall, color = EmeraldSuccess)
+                        }
+                        is BackendTestState.Error -> Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(Icons.Rounded.ErrorOutline, contentDescription = null, tint = RoseError, modifier = Modifier.size(16.dp))
+                            Text(backendTestState.message, style = MaterialTheme.typography.bodySmall, color = RoseError)
+                        }
+                    }
+                }
+            }
+
+            // 10. About KazisTube
+            item {
+                SettingsSectionCard(title = "About") {
+                    NavRowItem(
+                        title = "About KazisTube",
+                        subtitle = "KazisTube by KazisMods • v${BuildConfig.VERSION_NAME}",
+                        icon = Icons.Rounded.Info,
+                        onClick = onOpenAbout,
+                    )
+                }
+            }
+
+            item { Spacer(Modifier.height(20.dp)) }
         }
+    }
+
+    if (showChangePinDialog) {
+        ChangePinDialog(
+            isChange = vaultCrypto.isPinConfigured(),
+            onSave = { pin ->
+                vaultCrypto.setupOrChangePin(pin)
+                showChangePinDialog = false
+                onShowMessage("Private Store PIN updated")
+            },
+            onDismiss = { showChangePinDialog = false },
+        )
+    }
+}
+
+@Composable
+private fun ChangePinDialog(
+    isChange: Boolean,
+    onSave: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var pin1 by remember { mutableStateOf("") }
+    var pin2 by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (isChange) "Change Vault PIN" else "Set Vault PIN") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = pin1,
+                    onValueChange = { pin1 = it.take(16) },
+                    label = { Text("New PIN (4+ digits)") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                )
+                OutlinedTextField(
+                    value = pin2,
+                    onValueChange = { pin2 = it.take(16) },
+                    label = { Text("Confirm PIN") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                )
+                if (error != null) {
+                    Text(error!!, style = MaterialTheme.typography.bodySmall, color = RoseError)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                when {
+                    pin1.length < 4 -> error = "PIN must be at least 4 characters."
+                    pin1 != pin2 -> error = "PINs do not match."
+                    else -> onSave(pin1)
+                }
+            }) { Text("Save") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}
+
+@Composable
+private fun NavRowItem(
+    title: String,
+    subtitle: String,
+    icon: ImageVector,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+        Spacer(Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleSmall)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun PermissionRow(label: String, granted: Boolean) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, style = MaterialTheme.typography.bodyMedium)
+        KazisBadgePill(
+            text = if (granted) "Granted" else "Not Granted",
+            containerColor = if (granted) EmeraldContainer else AmberContainer,
+            contentColor = if (granted) EmeraldSuccess else AmberPaused,
+        )
+    }
+}
+
+@Composable
+private fun StorageStatRow(label: String, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(value, style = MaterialTheme.typography.labelLarge)
     }
 }
 
@@ -623,7 +907,7 @@ fun AboutScreen(
                             Text("KazisTube", style = MaterialTheme.typography.headlineMedium)
                             KazisBadgePill(text = "by KazisMods • v${BuildConfig.VERSION_NAME}")
                             Text(
-                                text = "A privacy-first Android browser featuring automatic & manual media detection, HLS playlist parsing, real-time resumable downloads, and an optional self-hosted yt-dlp extractor bridge.",
+                                text = "Free video discovery, hardened multi-tab browser, automatic & manual media detection, resumable download manager, in-app Media Gallery, SAF File Manager, and encrypted Private Store.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -631,17 +915,17 @@ fun AboutScreen(
                     }
                 }
                 item {
-                    SettingsSectionCard(title = "Security & Compliance") {
+                    SettingsSectionCard(title = "Security & Privacy") {
                         BulletLine(Icons.Rounded.Security, "Strict HTTPS verification — SSL certificates are never bypassed.")
-                        BulletLine(Icons.Rounded.Security, "DRM & encrypted streams are detected and never circumvented.")
-                        BulletLine(Icons.Rounded.Security, "Zero hidden tracking, zero hardcoded API keys, zero broad media storage permissions on Android 10+.")
-                        BulletLine(Icons.Rounded.Security, "Room database with non-destructive migration scaffold keeps downloads, bookmarks & history local.")
+                        BulletLine(Icons.Rounded.Security, "Private Store files are AES-256-GCM encrypted using Android Keystore keys.")
+                        BulletLine(Icons.Rounded.Security, "Vault PINs are hashed with salted PBKDF2 and protected by attempt rate limiting.")
+                        BulletLine(Icons.Rounded.Security, "Optional API keys are encrypted locally — zero keys bundled in the APK.")
                     }
                 }
                 item {
                     SettingsSectionCard(title = "Architecture") {
                         Text(
-                            "Kotlin • Jetpack Compose • Material 3 • Room Database • OkHttp • Scoped MediaStore Downloads • Hardened WebView JS Observer",
+                            "Kotlin • Jetpack Compose • Material 3 • Room Database (v2) • OkHttp • Storage Access Framework • Android Keystore & BiometricPrompt",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -661,4 +945,24 @@ private fun BulletLine(icon: ImageVector, text: String) {
         Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp).padding(top = 2.dp))
         Text(text, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
+}
+
+private fun openNotificationSettings(context: Context) {
+    val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+        }
+    } else {
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.fromParts("package", context.packageName, null)
+        }
+    }
+    runCatching { context.startActivity(intent) }
+}
+
+private fun openAppDetailsSettings(context: Context) {
+    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+        data = Uri.fromParts("package", context.packageName, null)
+    }
+    runCatching { context.startActivity(intent) }
 }

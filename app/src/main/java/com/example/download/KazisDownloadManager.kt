@@ -1,8 +1,6 @@
 package com.example.download
 
 import android.content.Context
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import com.example.data.db.DownloadEntity
 import com.example.data.db.DownloadLocation
 import com.example.data.db.DownloadStatus
@@ -11,6 +9,7 @@ import com.example.media.ManifestParsers
 import com.example.media.MediaExtractorEngine
 import com.example.model.DetectedMedia
 import com.example.model.MediaFormatOption
+import com.example.util.NetworkConnectivityHelper
 import com.example.util.UrlAndFormatUtils
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -56,7 +55,6 @@ class KazisDownloadManager(
         _notificationSnapshot.asStateFlow()
 
     init {
-        // Recover cleanly after process restarts without faking progress
         scope.launch {
             repository.pauseActiveOnStartup()
         }
@@ -82,8 +80,21 @@ class KazisDownloadManager(
             return Result.failure(IllegalArgumentException("Invalid media URL."))
         }
 
+        // Prevent duplicate downloads
+        val duplicate = repository.findDuplicateDownload(
+            url = format.url,
+            pageUrl = media.sourcePageUrl,
+            resolution = format.resolutionLabel,
+            format = format.container.uppercase(),
+        )
+        if (duplicate != null) {
+            return Result.failure(
+                IllegalStateException("Already in Downloads (${duplicate.statusEnum.name.lowercase()}): ${duplicate.title}")
+            )
+        }
+
         val settings = repository.getSettings()
-        if (settings.wifiOnly && !isOnWifi()) {
+        if (settings.wifiOnly && !NetworkConnectivityHelper.isOnWifiOrEthernet(context)) {
             return Result.failure(IllegalStateException("Wi-Fi only mode is enabled in Settings. Connect to Wi-Fi or disable the restriction."))
         }
 
@@ -114,6 +125,7 @@ class KazisDownloadManager(
                 supportsResume = format.supportsResume && !format.isHls,
                 isHls = format.isHls,
                 downloadLocation = location.name,
+                extractionMeta = media.source.name,
             )
         )
 
@@ -139,7 +151,6 @@ class KazisDownloadManager(
         scope.launch {
             val entity = repository.getDownload(id) ?: return@launch
             if (entity.isHls || !entity.supportsResume) {
-                // Honestly restart from beginning if server doesn't advertise Range resume
                 DownloadStorageHelper.getTempFile(context, entity.id, entity.fileName).delete()
                 repository.updateDownloadProgress(
                     id = id,
@@ -161,7 +172,25 @@ class KazisDownloadManager(
     }
 
     fun retryDownload(id: Long) {
-        resumeDownload(id)
+        scope.launch {
+            val entity = repository.getDownload(id) ?: return@launch
+            // If last failure was an expired/blocked link, attempt one fresh re-extraction from sourcePageUrl
+            if (entity.lastHttpCode in listOf(401, 403, 404, 410) &&
+                entity.sourcePageUrl != entity.mediaUrl &&
+                UrlAndFormatUtils.isSafeWebUrl(entity.sourcePageUrl)
+            ) {
+                val settings = repository.getSettings()
+                val refreshed = extractorEngine.refreshExpiredUrl(
+                    sourcePageUrl = entity.sourcePageUrl,
+                    preferredResolution = entity.resolutionLabel,
+                    backendUrl = settings.extractorBackendUrl,
+                )
+                if (!refreshed.isNullOrBlank()) {
+                    repository.refreshDownloadMediaUrl(id, refreshed)
+                }
+            }
+            resumeDownload(id)
+        }
     }
 
     fun cancelDownload(id: Long) {
@@ -193,9 +222,7 @@ class KazisDownloadManager(
     }
 
     fun clearHistory() {
-        scope.launch {
-            repository.clearDownloadHistory()
-        }
+        scope.launch { repository.clearDownloadHistory() }
     }
 
     fun triggerQueueProcessing() {
@@ -203,8 +230,7 @@ class KazisDownloadManager(
             queueMutex.withLock {
                 val settings = repository.getSettings()
                 val maxConcurrent = settings.maxConcurrentDownloads.coerceIn(1, 3)
-                val currentlyRunning = activeJobs.size
-                val slots = maxConcurrent - currentlyRunning
+                val slots = maxConcurrent - activeJobs.size
                 if (slots <= 0) return@withLock
 
                 val queued = repository.getQueuedDownloads().take(slots)
@@ -214,7 +240,7 @@ class KazisDownloadManager(
                     cancelFlags.remove(item.id)
                     val job = scope.launch {
                         try {
-                            runDownloadTask(item)
+                            runDownloadTask(item, allowReextract = true)
                         } finally {
                             activeJobs.remove(item.id)
                             refreshNotificationState()
@@ -227,12 +253,13 @@ class KazisDownloadManager(
         }
     }
 
-    private suspend fun runDownloadTask(entity: DownloadEntity) {
-        if (!isNetworkAvailable()) {
+    private suspend fun runDownloadTask(entity: DownloadEntity, allowReextract: Boolean) {
+        if (!NetworkConnectivityHelper.isInternetAvailable(context)) {
             repository.updateDownloadStatus(
                 entity.id,
                 DownloadStatus.FAILED,
-                "Network unavailable. Check your connection and retry.",
+                "Network unavailable. Check your connection and tap Retry.",
+                httpCode = 0,
             )
             emitFailure("Network unavailable")
             return
@@ -241,21 +268,18 @@ class KazisDownloadManager(
         if (entity.isHls) {
             downloadHlsStream(entity)
         } else {
-            downloadDirectFile(entity)
+            downloadDirectFile(entity, allowReextract)
         }
     }
 
-    private suspend fun downloadDirectFile(entity: DownloadEntity) {
+    private suspend fun downloadDirectFile(entity: DownloadEntity, allowReextract: Boolean) {
         val tempFile = DownloadStorageHelper.getTempFile(context, entity.id, entity.fileName)
         var existingBytes = if (entity.supportsResume && tempFile.exists()) tempFile.length() else 0L
 
         val reqBuilder = Request.Builder()
             .url(entity.mediaUrl)
             .get()
-            .header("User-Agent", MediaExtractorEngine.USER_AGENT)
-        if (UrlAndFormatUtils.isSafeWebUrl(entity.sourcePageUrl)) {
-            reqBuilder.header("Referer", entity.sourcePageUrl)
-        }
+            .apply { extractorEngine.applyPermittedHeaders(this, entity.mediaUrl, entity.sourcePageUrl) }
         if (existingBytes > 0L) {
             reqBuilder.header("Range", "bytes=$existingBytes-")
         }
@@ -274,28 +298,53 @@ class KazisDownloadManager(
 
             okHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
                 if (!resp.isSuccessful && resp.code != 206) {
-                    val message = when (resp.code) {
-                        403, 401 -> "Access denied (HTTP ${resp.code}). The media link may have expired or require login."
-                        404, 410 -> "Media link expired or not found (HTTP ${resp.code})."
-                        416 -> {
-                            existingBytes = 0L
+                    // Attempt legitimate one-shot URL refresh on expired/blocked links
+                    if (allowReextract &&
+                        resp.code in listOf(401, 403, 404, 410) &&
+                        entity.sourcePageUrl != entity.mediaUrl &&
+                        UrlAndFormatUtils.isSafeWebUrl(entity.sourcePageUrl)
+                    ) {
+                        val settings = repository.getSettings()
+                        val freshUrl = extractorEngine.refreshExpiredUrl(
+                            sourcePageUrl = entity.sourcePageUrl,
+                            preferredResolution = entity.resolutionLabel,
+                            backendUrl = settings.extractorBackendUrl,
+                        )
+                        if (!freshUrl.isNullOrBlank() && freshUrl != entity.mediaUrl) {
                             tempFile.delete()
-                            "Server rejected resume offset (HTTP 416). Please retry."
+                            repository.refreshDownloadMediaUrl(entity.id, freshUrl)
+                            val refreshed = repository.getDownload(entity.id) ?: return
+                            downloadDirectFile(refreshed, allowReextract = false)
+                            return
                         }
-                        else -> "Server returned HTTP ${resp.code}."
                     }
-                    repository.updateDownloadStatus(entity.id, DownloadStatus.FAILED, message)
+
+                    if (resp.code == 416) {
+                        tempFile.delete()
+                    }
+                    val retryAfter = resp.header("Retry-After")?.toLongOrNull()
+                    val message = NetworkConnectivityHelper.describeHttpDownloadError(resp.code, retryAfter)
+                    repository.updateDownloadStatus(entity.id, DownloadStatus.FAILED, message, httpCode = resp.code)
+                    emitFailure(message)
+                    return
+                }
+
+                // Pre-flight verification: never save an HTML error/login page as a video file
+                val contentType = resp.header("Content-Type").orEmpty().substringBefore(';').trim()
+                if (contentType.startsWith("text/html", ignoreCase = true) ||
+                    contentType.startsWith("application/json", ignoreCase = true)
+                ) {
+                    tempFile.delete()
+                    val message = "Server returned $contentType instead of media. The link may have expired or require login."
+                    repository.updateDownloadStatus(entity.id, DownloadStatus.FAILED, message, httpCode = resp.code)
                     emitFailure(message)
                     return
                 }
 
                 val isResumed = resp.code == 206 && existingBytes > 0L
-                if (!isResumed) {
-                    existingBytes = 0L
-                }
+                if (!isResumed) existingBytes = 0L
                 val supportsResume = resp.code == 206 ||
-                    resp.header("Accept-Ranges").equals("bytes", ignoreCase = true) ||
-                    entity.supportsResume
+                    resp.header("Accept-Ranges").equals("bytes", ignoreCase = true)
 
                 val contentLength = resp.body?.contentLength() ?: -1L
                 val totalBytes = when {
@@ -366,12 +415,14 @@ class KazisDownloadManager(
                     runCatching { input.close() }
                 }
 
+                val settings = repository.getSettings()
                 val saved = DownloadStorageHelper.finalizeCompletedFile(
                     context = context,
                     tempFile = tempFile,
                     fileName = entity.fileName,
                     mimeType = entity.mimeType,
                     location = entity.locationEnum,
+                    safTreeUri = settings.defaultTreeUri,
                 )
                 repository.markDownloadCompleted(entity.id, saved.filePath, saved.contentUri, saved.finalSize)
                 _notificationSnapshot.value = _notificationSnapshot.value.copy(
@@ -385,12 +436,10 @@ class KazisDownloadManager(
                     tempFile.delete()
                     repository.updateDownloadStatus(entity.id, DownloadStatus.CANCELLED, null)
                 }
-                pauseFlags[entity.id] == true -> {
-                    repository.updateDownloadStatus(entity.id, DownloadStatus.PAUSED, null)
-                }
                 else -> repository.updateDownloadStatus(entity.id, DownloadStatus.PAUSED, null)
             }
         } catch (e: Exception) {
+            tempFile.delete()
             val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "Download interrupted."
             repository.updateDownloadStatus(entity.id, DownloadStatus.FAILED, msg)
             emitFailure(msg)
@@ -414,9 +463,8 @@ class KazisDownloadManager(
             )
 
             val manifestText = extractorEngine.fetchText(entity.mediaUrl, entity.sourcePageUrl, maxBytes = 1_000_000)
-                ?: throw IOException("Could not fetch HLS playlist.")
+                ?: throw IOException("Could not fetch HLS playlist (server may have blocked or expired the link).")
 
-            // If a master playlist URL was supplied directly, resolve the first valid variant
             val targetMediaPlaylistUrl: String
             val mediaManifestText: String
             if (manifestText.contains("#EXT-X-STREAM-INF:")) {
@@ -433,15 +481,9 @@ class KazisDownloadManager(
             }
 
             val parsed = ManifestParsers.parseHlsMediaPlaylist(mediaManifestText, targetMediaPlaylistUrl)
-            if (parsed.isEncrypted) {
-                throw IOException("This HLS stream is encrypted (EXT-X-KEY). KazisTube does not bypass DRM.")
-            }
-            if (parsed.isLive) {
-                throw IOException("Live HLS streams cannot be downloaded as finite files.")
-            }
-            if (parsed.segmentUrls.isEmpty()) {
-                throw IOException("No video segments found in HLS playlist.")
-            }
+            if (parsed.isEncrypted) throw IOException("This HLS stream is encrypted (EXT-X-KEY). KazisTube does not bypass DRM.")
+            if (parsed.isLive) throw IOException("Live HLS streams cannot be downloaded as finite files.")
+            if (parsed.segmentUrls.isEmpty()) throw IOException("No video segments found in HLS playlist.")
 
             val totalSegments = parsed.segmentUrls.size
             var downloadedBytes = 0L
@@ -456,17 +498,15 @@ class KazisDownloadManager(
                     val req = Request.Builder()
                         .url(segmentUrl)
                         .get()
-                        .header("User-Agent", MediaExtractorEngine.USER_AGENT)
-                        .apply {
-                            if (UrlAndFormatUtils.isSafeWebUrl(entity.sourcePageUrl)) {
-                                header("Referer", entity.sourcePageUrl)
-                            }
-                        }
+                        .apply { extractorEngine.applyPermittedHeaders(this, segmentUrl, entity.sourcePageUrl) }
                         .build()
 
                     okHttpClient.newCall(req).execute().use { resp ->
                         if (!resp.isSuccessful) {
-                            throw IOException("HLS segment ${index + 1}/$totalSegments failed (HTTP ${resp.code})")
+                            throw IOException(
+                                "HLS segment ${index + 1}/$totalSegments failed: " +
+                                    NetworkConnectivityHelper.describeHttpDownloadError(resp.code)
+                            )
                         }
                         val input = resp.body?.byteStream() ?: throw IOException("Empty HLS segment")
                         input.use { stream ->
@@ -483,9 +523,7 @@ class KazisDownloadManager(
                     val done = index + 1
                     val elapsedSec = ((System.currentTimeMillis() - startTime) / 1000.0).coerceAtLeast(0.5)
                     val speed = (downloadedBytes / elapsedSec).toLong()
-                    val eta = if (done > 0) {
-                        ((totalSegments - done) * (elapsedSec / done)).toLong()
-                    } else -1L
+                    val eta = if (done > 0) ((totalSegments - done) * (elapsedSec / done)).toLong() else -1L
 
                     repository.updateDownloadProgress(
                         id = entity.id,
@@ -498,22 +536,23 @@ class KazisDownloadManager(
                         segDone = done,
                         supportsResume = false,
                     )
-                    val percent = (done * 100) / totalSegments
                     _notificationSnapshot.value = DownloadNotificationSnapshot(
                         activeCount = activeJobs.size.coerceAtLeast(1),
                         primaryTitle = entity.title,
-                        progressPercent = percent,
+                        progressPercent = (done * 100) / totalSegments,
                         speedBytesPerSec = speed,
                     )
                 }
             }
 
+            val settings = repository.getSettings()
             val saved = DownloadStorageHelper.finalizeCompletedFile(
                 context = context,
                 tempFile = tempFile,
                 fileName = entity.fileName,
                 mimeType = entity.mimeType,
                 location = entity.locationEnum,
+                safTreeUri = settings.defaultTreeUri,
             )
             repository.markDownloadCompleted(entity.id, saved.filePath, saved.contentUri, saved.finalSize)
             _notificationSnapshot.value = _notificationSnapshot.value.copy(
@@ -552,20 +591,5 @@ class KazisDownloadManager(
 
     private fun emitFailure(message: String) {
         _notificationSnapshot.value = _notificationSnapshot.value.copy(lastFailedMessage = message)
-    }
-
-    private fun isNetworkAvailable(): Boolean {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
-        val net = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(net) ?: return false
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-    }
-
-    private fun isOnWifi(): Boolean {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
-        val net = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(net) ?: return false
-        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
     }
 }

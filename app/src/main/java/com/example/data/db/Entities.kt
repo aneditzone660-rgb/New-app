@@ -21,6 +21,15 @@ enum class SearchEngine(val label: String, val queryPrefix: String, val homeUrl:
 enum class DownloadLocation(val label: String, val description: String) {
     PUBLIC_DOWNLOADS("Downloads/KazisTube", "Visible in Gallery & File Manager"),
     APP_PRIVATE("App Private Storage", "Stored privately inside KazisTube"),
+    SAF_TREE("Custom Folder (SAF)", "User-chosen folder via Storage Access Framework"),
+}
+
+enum class VaultCategory(val label: String) {
+    PHOTO("Photos"),
+    VIDEO("Videos"),
+    AUDIO("Audio"),
+    DOCUMENT("Documents"),
+    OTHER("Files"),
 }
 
 @Entity(tableName = "downloads")
@@ -50,6 +59,10 @@ data class DownloadEntity(
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),
     val completedAt: Long? = null,
+    // v2 columns for reliable HTTP 403 recovery & diagnostics
+    val lastHttpCode: Int = 0,
+    val retryCount: Int = 0,
+    val extractionMeta: String = "",
 ) {
     val statusEnum: DownloadStatus
         get() = runCatching { DownloadStatus.valueOf(status) }.getOrDefault(DownloadStatus.FAILED)
@@ -97,6 +110,14 @@ data class AppSettingsEntity(
     val maxConcurrentDownloads: Int = 2,
     val defaultDownloadLocation: String = DownloadLocation.PUBLIC_DOWNLOADS.name,
     val extractorBackendUrl: String = "",
+    // v2 settings
+    val autoLockTimeoutSec: Int = 60,
+    val biometricEnabled: Boolean = false,
+    val defaultTreeUri: String = "",
+    val gallerySortMode: String = "NEWEST",
+    val pexelsApiKeyEnc: String = "",
+    val pixabayApiKeyEnc: String = "",
+    val youtubeApiKeyEnc: String = "",
 ) {
     val searchEngineEnum: SearchEngine
         get() = runCatching { SearchEngine.valueOf(searchEngine) }.getOrDefault(SearchEngine.GOOGLE)
@@ -105,3 +126,4 @@ data class AppSettingsEntity(
         get() = runCatching { DownloadLocation.valueOf(defaultDownloadLocation) }
             .getOrDefault(DownloadLocation.PUBLIC_DOWNLOADS)
 }
+

@@ -9,7 +9,8 @@
     <files-path
         name="internal_downloads"
         path="downloads/" />
+    <!-- Strictly confined cache folder; NEVER expose vault_view_tmp or private_vault -->
     <cache-path
-        name="cache_files"
-        path="." />
+        name="share_cache"
+        path="share_tmp/" />
 </paths>

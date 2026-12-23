@@ -9,6 +9,7 @@ import android.os.Environment
 import android.os.StatFs
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
+import androidx.documentfile.provider.DocumentFile
 import com.example.data.db.DownloadEntity
 import com.example.data.db.DownloadLocation
 import java.io.File
@@ -44,20 +45,39 @@ object DownloadStorageHelper {
         }.getOrDefault(Long.MAX_VALUE)
     }
 
-    /**
-     * Moves or copies a completed temp file into the user's chosen storage destination.
-     */
     fun finalizeCompletedFile(
         context: Context,
         tempFile: File,
         fileName: String,
         mimeType: String,
         location: DownloadLocation,
+        safTreeUri: String = "",
     ): SavedFileResult {
         if (!tempFile.exists() || tempFile.length() == 0L) {
             throw IOException("Downloaded file is empty.")
         }
         val finalSize = tempFile.length()
+
+        // User-selected SAF folder destination
+        if (location == DownloadLocation.SAF_TREE && safTreeUri.isNotBlank()) {
+            val tree = DocumentFile.fromTreeUri(context, Uri.parse(safTreeUri))
+            if (tree != null && tree.canWrite()) {
+                val created = tree.createFile(mimeType.ifBlank { "application/octet-stream" }, fileName)
+                if (created != null) {
+                    context.contentResolver.openOutputStream(created.uri)?.use { out ->
+                        FileInputStream(tempFile).use { input ->
+                            input.copyTo(out, bufferSize = 64 * 1024)
+                        }
+                    } ?: throw IOException("Could not write to selected SAF folder.")
+                    tempFile.delete()
+                    return SavedFileResult(
+                        filePath = "${tree.name ?: "Custom Folder"}/${created.name ?: fileName}",
+                        contentUri = created.uri.toString(),
+                        finalSize = finalSize,
+                    )
+                }
+            }
+        }
 
         if (location == DownloadLocation.PUBLIC_DOWNLOADS) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -93,7 +113,6 @@ object DownloadStorageHelper {
                     throw e
                 }
             } else {
-                // Legacy Android 7–9 (API 24–28): write to public Downloads if writable
                 val pubDir = File(
                     Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
                     PUBLIC_SUBFOLDER,
@@ -102,11 +121,7 @@ object DownloadStorageHelper {
                 val dest = uniqueFile(destDir, fileName)
                 tempFile.copyTo(dest, overwrite = true)
                 tempFile.delete()
-                val uri = FileProvider.getUriForFile(
-                    context,
-                    "${context.packageName}.fileprovider",
-                    dest,
-                )
+                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", dest)
                 return SavedFileResult(
                     filePath = dest.absolutePath,
                     contentUri = uri.toString(),
@@ -115,15 +130,10 @@ object DownloadStorageHelper {
             }
         }
 
-        // App-private destination
         val dest = uniqueFile(getPrivateDownloadsDir(context), fileName)
         tempFile.copyTo(dest, overwrite = true)
         tempFile.delete()
-        val uri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.fileprovider",
-            dest,
-        )
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", dest)
         return SavedFileResult(
             filePath = dest.absolutePath,
             contentUri = uri.toString(),

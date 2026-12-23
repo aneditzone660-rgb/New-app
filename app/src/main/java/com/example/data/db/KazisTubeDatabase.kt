@@ -14,7 +14,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         HistoryEntity::class,
         AppSettingsEntity::class,
     ],
-    version = 1,
+    version = 2,
     exportSchema = false,
 )
 abstract class KazisTubeDatabase : RoomDatabase() {
@@ -30,11 +30,91 @@ abstract class KazisTubeDatabase : RoomDatabase() {
         private var INSTANCE: KazisTubeDatabase? = null
 
         /**
-         * Example non-destructive migration scaffold for future schema updates.
-         * Add MIGRATION_1_2, MIGRATION_2_3 here so user downloads, bookmarks,
-         * and history are preserved across APK upgrades.
+         * Non-destructive v1 -> v2 migration preserving all existing downloads,
+         * bookmarks, browsing history, and user settings across app upgrades.
          */
-        private val MIGRATIONS: Array<Migration> = emptyArray()
+        val MIGRATION_1_2: Migration = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE downloads ADD COLUMN lastHttpCode INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE downloads ADD COLUMN retryCount INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE downloads ADD COLUMN extractionMeta TEXT NOT NULL DEFAULT ''")
+
+                db.execSQL("ALTER TABLE app_settings ADD COLUMN autoLockTimeoutSec INTEGER NOT NULL DEFAULT 60")
+                db.execSQL("ALTER TABLE app_settings ADD COLUMN biometricEnabled INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE app_settings ADD COLUMN defaultTreeUri TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE app_settings ADD COLUMN gallerySortMode TEXT NOT NULL DEFAULT 'NEWEST'")
+                db.execSQL("ALTER TABLE app_settings ADD COLUMN pexelsApiKeyEnc TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE app_settings ADD COLUMN pixabayApiKeyEnc TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE app_settings ADD COLUMN youtubeApiKeyEnc TEXT NOT NULL DEFAULT ''")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS gallery_albums (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        name TEXT NOT NULL,
+                        createdAt INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS gallery_album_items (
+                        albumId INTEGER NOT NULL,
+                        mediaUri TEXT NOT NULL,
+                        addedAt INTEGER NOT NULL,
+                        PRIMARY KEY(albumId, mediaUri)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS gallery_favorites (
+                        mediaUri TEXT NOT NULL PRIMARY KEY,
+                        addedAt INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS recently_watched (
+                        videoId TEXT NOT NULL PRIMARY KEY,
+                        title TEXT NOT NULL,
+                        sourceName TEXT NOT NULL,
+                        thumbnailUrl TEXT NOT NULL,
+                        watchUrl TEXT NOT NULL,
+                        directMediaUrl TEXT NOT NULL,
+                        durationLabel TEXT NOT NULL,
+                        licenseInfo TEXT NOT NULL,
+                        watchedAt INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS vault_items (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        displayName TEXT NOT NULL,
+                        encryptedFileName TEXT NOT NULL,
+                        mimeType TEXT NOT NULL,
+                        category TEXT NOT NULL,
+                        sizeBytes INTEGER NOT NULL,
+                        originalExtension TEXT NOT NULL,
+                        ivBase64 TEXT NOT NULL,
+                        importedAt INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS saved_folders (
+                        treeUri TEXT NOT NULL PRIMARY KEY,
+                        displayName TEXT NOT NULL,
+                        addedAt INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
 
         fun getInstance(context: Context): KazisTubeDatabase {
             return INSTANCE ?: synchronized(this) {
@@ -43,17 +123,19 @@ abstract class KazisTubeDatabase : RoomDatabase() {
                     KazisTubeDatabase::class.java,
                     DB_NAME,
                 )
-                    .addMigrations(*MIGRATIONS)
+                    .addMigrations(MIGRATION_1_2)
                     .addCallback(object : Callback() {
                         override fun onCreate(db: SupportSQLiteDatabase) {
                             super.onCreate(db)
-                            // Seed default settings row atomically
                             db.execSQL(
                                 """
                                 INSERT OR IGNORE INTO app_settings
                                 (id, homeUrl, searchEngine, themeMode, wifiOnly, autoDetectMedia,
-                                 desktopModeDefault, maxConcurrentDownloads, defaultDownloadLocation, extractorBackendUrl)
-                                VALUES (1, 'https://www.google.com', 'GOOGLE', 'DARK', 0, 1, 0, 2, 'PUBLIC_DOWNLOADS', '')
+                                 desktopModeDefault, maxConcurrentDownloads, defaultDownloadLocation, extractorBackendUrl,
+                                 autoLockTimeoutSec, biometricEnabled, defaultTreeUri, gallerySortMode,
+                                 pexelsApiKeyEnc, pixabayApiKeyEnc, youtubeApiKeyEnc)
+                                VALUES (1, 'https://www.google.com', 'GOOGLE', 'DARK', 0, 1, 0, 2, 'PUBLIC_DOWNLOADS', '',
+                                        60, 0, '', 'NEWEST', '', '', '')
                                 """.trimIndent()
                             )
                         }

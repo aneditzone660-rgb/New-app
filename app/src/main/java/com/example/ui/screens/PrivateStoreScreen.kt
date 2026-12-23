@@ -1,0 +1,701 @@
+package com.example.ui.screens
+
+import android.net.Uri
+import android.provider.DocumentsContract
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AudioFile
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Fingerprint
+import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.InsertDriveFile
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.Outbox
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.VideoFile
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.PrimaryScrollableTabRow
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
+import com.example.data.db.VaultCategory
+import com.example.data.db.VaultItemEntity
+import com.example.ui.components.ConfirmDeleteDialog
+import com.example.ui.components.KazisBadgePill
+import com.example.ui.components.KazisEmptyState
+import com.example.ui.theme.EmeraldContainer
+import com.example.ui.theme.EmeraldSuccess
+import com.example.ui.theme.RoseError
+import com.example.util.UrlAndFormatUtils
+import com.example.vault.PinVerifyResult
+import com.example.vault.VaultCryptoManager
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.io.File
+import java.util.Locale
+
+private val VAULT_TABS = listOf("All Files", "Photos", "Videos", "Audio", "Documents")
+
+@Composable
+fun PrivateStoreScreen(
+    vaultCrypto: VaultCryptoManager,
+    items: List<VaultItemEntity>,
+    isUnlocked: Boolean,
+    biometricEnabled: Boolean,
+    onUnlockSuccess: () -> Unit,
+    onLockVault: () -> Unit,
+    onImportCompleted: (VaultItemEntity) -> Unit,
+    onRenameItem: (Long, String) -> Unit,
+    onDeleteItem: (VaultItemEntity) -> Unit,
+    onUserActivity: () -> Unit,
+    onBack: () -> Unit,
+    onShowMessage: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    BackHandler(onBack = onBack)
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    if (!isUnlocked) {
+        VaultLockedView(
+            vaultCrypto = vaultCrypto,
+            biometricEnabled = biometricEnabled,
+            onUnlocked = onUnlockSuccess,
+            onBack = onBack,
+            modifier = modifier,
+        )
+        return
+    }
+
+    var selectedTab by remember { mutableIntStateOf(0) }
+    var searchQuery by remember { mutableStateOf("") }
+    var showSearch by remember { mutableStateOf(false) }
+    var isImporting by remember { mutableStateOf(false) }
+
+    var pendingOriginalDeleteUri by remember { mutableStateOf<Uri?>(null) }
+    var previewItem by remember { mutableStateOf<VaultItemEntity?>(null) }
+    var previewDecryptedFile by remember { mutableStateOf<File?>(null) }
+    var renameTarget by remember { mutableStateOf<VaultItemEntity?>(null) }
+    var deleteTarget by remember { mutableStateOf<VaultItemEntity?>(null) }
+    var exportWarningTarget by remember { mutableStateOf<VaultItemEntity?>(null) }
+    var exportPendingItem by remember { mutableStateOf<VaultItemEntity?>(null) }
+
+    val importPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            onUserActivity()
+            isImporting = true
+            scope.launch {
+                val res = vaultCrypto.encryptAndImportFile(uri)
+                isImporting = false
+                res.onSuccess { entity ->
+                    onImportCompleted(entity)
+                    onShowMessage("Encrypted & added to Private Store")
+                    // Always ask explicitly before touching the original file
+                    pendingOriginalDeleteUri = uri
+                }.onFailure { err ->
+                    onShowMessage(err.message ?: "Could not encrypt file.")
+                }
+            }
+        }
+    }
+
+    val exportPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("*/*"),
+    ) { destUri ->
+        val item = exportPendingItem
+        exportPendingItem = null
+        if (destUri != null && item != null) {
+            scope.launch {
+                vaultCrypto.exportToDestinationUri(item, destUri)
+                    .onSuccess { onShowMessage("Exported unencrypted copy of ${item.displayName}") }
+                    .onFailure { onShowMessage(it.message ?: "Export failed") }
+            }
+        }
+    }
+
+    // In-vault preview viewer (decrypts strictly to cacheDir/vault_view_tmp/ and wipes on close)
+    if (previewItem != null && previewDecryptedFile != null) {
+        val currentItem = previewItem!!
+        val file = previewDecryptedFile!!
+        BackHandler {
+            file.delete()
+            vaultCrypto.wipeTempViewCache()
+            previewItem = null
+            previewDecryptedFile = null
+        }
+        DisposableEffect(file) {
+            onDispose {
+                runCatching { file.delete() }
+                vaultCrypto.wipeTempViewCache()
+            }
+        }
+        Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+            when (currentItem.categoryEnum) {
+                VaultCategory.PHOTO -> ZoomableImageView(uri = file, contentDescription = currentItem.displayName)
+                VaultCategory.VIDEO, VaultCategory.AUDIO -> InlineVideoPlayer(uri = Uri.fromFile(file), modifier = Modifier.fillMaxSize())
+                else -> {
+                    Column(
+                        modifier = Modifier.fillMaxSize().padding(32.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        Icon(Icons.Rounded.Description, contentDescription = null, tint = Color.White, modifier = Modifier.size(64.dp))
+                        Spacer(Modifier.height(12.dp))
+                        Text(currentItem.displayName, style = MaterialTheme.typography.titleLarge, color = Color.White)
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "Encrypted document (${UrlAndFormatUtils.formatBytes(currentItem.sizeBytes)}). Use Export to open it in an external document viewer.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Color(0xFFCBC6DE),
+                        )
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0x99000000))
+                    .padding(horizontal = 4.dp, vertical = 8.dp)
+                    .align(Alignment.TopCenter),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = {
+                    file.delete()
+                    vaultCrypto.wipeTempViewCache()
+                    previewItem = null
+                    previewDecryptedFile = null
+                }) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Close preview", tint = Color.White)
+                }
+                Text(
+                    text = currentItem.displayName,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                KazisBadgePill(text = "AES-GCM", containerColor = EmeraldContainer, contentColor = EmeraldSuccess)
+                Spacer(Modifier.width(8.dp))
+            }
+        }
+        return
+    }
+
+    val filtered = remember(items, selectedTab, searchQuery) {
+        val byCat = when (selectedTab) {
+            1 -> items.filter { it.categoryEnum == VaultCategory.PHOTO }
+            2 -> items.filter { it.categoryEnum == VaultCategory.VIDEO }
+            3 -> items.filter { it.categoryEnum == VaultCategory.AUDIO }
+            4 -> items.filter { it.categoryEnum == VaultCategory.DOCUMENT }
+            else -> items
+        }
+        val q = searchQuery.trim().lowercase(Locale.ROOT)
+        if (q.isEmpty()) byCat else byCat.filter { it.displayName.lowercase(Locale.ROOT).contains(q) }
+    }
+
+    Column(modifier = modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Private Store", style = MaterialTheme.typography.headlineSmall)
+                Text(
+                    "${items.size} encrypted file(s) • Isolated from Gallery",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = EmeraldSuccess,
+                )
+            }
+            IconButton(onClick = { showSearch = !showSearch }) {
+                Icon(Icons.Rounded.Search, contentDescription = "Search vault")
+            }
+            IconButton(
+                onClick = { importPicker.launch(arrayOf("*/*")) },
+                modifier = Modifier.testTag("vault_add_files_button"),
+            ) {
+                Icon(Icons.Rounded.Add, contentDescription = "Add encrypted files", tint = MaterialTheme.colorScheme.primary)
+            }
+            IconButton(
+                onClick = onLockVault,
+                modifier = Modifier.testTag("vault_lock_button"),
+            ) {
+                Icon(Icons.Rounded.Lock, contentDescription = "Lock vault")
+            }
+        }
+
+        if (showSearch) {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = { Text("Search Private Store…") },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+        }
+
+        PrimaryScrollableTabRow(selectedTabIndex = selectedTab, edgePadding = 12.dp) {
+            VAULT_TABS.forEachIndexed { idx, label ->
+                Tab(
+                    selected = selectedTab == idx,
+                    onClick = { selectedTab = idx },
+                    text = { Text(label) },
+                )
+            }
+        }
+
+        if (isImporting) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                Text("Encrypting file with Android Keystore AES-256-GCM…", style = MaterialTheme.typography.bodySmall)
+            }
+        }
+
+        if (filtered.isEmpty()) {
+            KazisEmptyState(
+                icon = Icons.Rounded.Security,
+                title = "Private Store is empty",
+                body = "Tap + to import photos, videos, audio, or documents. Files are AES-256-GCM encrypted in app-private storage and never indexed by MediaStore.",
+                actionLabel = "Add Files",
+                onAction = { importPicker.launch(arrayOf("*/*")) },
+            )
+        } else {
+            LazyColumn(
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                items(filtered, key = { it.id }) { item ->
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(MaterialTheme.shapes.medium)
+                            .clickable {
+                                onUserActivity()
+                                scope.launch {
+                                    vaultCrypto.decryptToTempPreview(item)
+                                        .onSuccess { decrypted ->
+                                            previewItem = item
+                                            previewDecryptedFile = decrypted
+                                        }
+                                        .onFailure { onShowMessage(it.message ?: "Could not decrypt file") }
+                                }
+                            },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(MaterialTheme.colorScheme.primaryContainer),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = when (item.categoryEnum) {
+                                        VaultCategory.PHOTO -> Icons.Rounded.Image
+                                        VaultCategory.VIDEO -> Icons.Rounded.VideoFile
+                                        VaultCategory.AUDIO -> Icons.Rounded.AudioFile
+                                        VaultCategory.DOCUMENT -> Icons.Rounded.Description
+                                        VaultCategory.OTHER -> Icons.Rounded.InsertDriveFile
+                                    },
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(item.displayName, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    "${item.categoryEnum.label} • ${UrlAndFormatUtils.formatBytes(item.sizeBytes)} • Encrypted",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            IconButton(onClick = { renameTarget = item }) {
+                                Icon(Icons.Rounded.Edit, contentDescription = "Rename")
+                            }
+                            IconButton(onClick = { exportWarningTarget = item }) {
+                                Icon(Icons.Rounded.Outbox, contentDescription = "Export")
+                            }
+                            IconButton(onClick = { deleteTarget = item }) {
+                                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete", tint = RoseError)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Explicit Keep / Delete Original prompt (NEVER auto-delete original user files)
+    pendingOriginalDeleteUri?.let { originalUri ->
+        AlertDialog(
+            onDismissRequest = { pendingOriginalDeleteUri = null },
+            icon = { Icon(Icons.Rounded.Security, contentDescription = null, tint = EmeraldSuccess) },
+            title = { Text("Keep or Delete Original?") },
+            text = {
+                Text(
+                    "Your file was encrypted and verified inside Private Store. Do you want to keep the original copy in shared storage or delete it?",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val deleted = runCatching {
+                        DocumentsContract.deleteDocument(context.contentResolver, originalUri)
+                    }.getOrDefault(false)
+                    onShowMessage(
+                        if (deleted) "Original file removed"
+                        else "Original file could not be deleted automatically by this provider. You can delete it manually."
+                    )
+                    pendingOriginalDeleteUri = null
+                }) {
+                    Text("Delete Original", color = RoseError)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingOriginalDeleteUri = null }) {
+                    Text("Keep Original")
+                }
+            },
+        )
+    }
+
+    // Explicit unencrypted export warning
+    exportWarningTarget?.let { item ->
+        AlertDialog(
+            onDismissRequest = { exportWarningTarget = null },
+            icon = { Icon(Icons.Rounded.LockOpen, contentDescription = null, tint = RoseError) },
+            title = { Text("Export Unencrypted Copy?") },
+            text = {
+                Text(
+                    "The exported copy of \"${item.displayName}\" will be saved to a public location you choose and will NO LONGER be protected by Private Store encryption.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    exportPendingItem = item
+                    exportWarningTarget = null
+                    exportPicker.launch(item.displayName)
+                }) {
+                    Text("Choose Destination")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { exportWarningTarget = null }) { Text("Cancel") }
+            },
+        )
+    }
+
+    renameTarget?.let { target ->
+        TextInputDialog(
+            title = "Rename Vault File",
+            label = "Display name",
+            initialValue = target.displayName,
+            confirmLabel = "Save",
+            onConfirm = {
+                if (it.isNotBlank()) onRenameItem(target.id, it)
+                renameTarget = null
+            },
+            onDismiss = { renameTarget = null },
+        )
+    }
+
+    deleteTarget?.let { item ->
+        ConfirmDeleteDialog(
+            title = "Delete Encrypted File?",
+            message = "Permanently delete \"${item.displayName}\" from Private Store? This cannot be undone.",
+            onConfirm = {
+                onDeleteItem(item)
+                deleteTarget = null
+            },
+            onDismiss = { deleteTarget = null },
+        )
+    }
+}
+
+@Composable
+private fun VaultLockedView(
+    vaultCrypto: VaultCryptoManager,
+    biometricEnabled: Boolean,
+    onUnlocked: () -> Unit,
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val isConfigured = remember { mutableStateOf(vaultCrypto.isPinConfigured()) }
+    var pinInput by remember { mutableStateOf("") }
+    var confirmPin by remember { mutableStateOf("") }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+    var lockoutSec by remember { mutableStateOf(vaultCrypto.getLockoutRemainingSeconds()) }
+
+    LaunchedEffect(lockoutSec) {
+        if (lockoutSec > 0L) {
+            delay(1000L)
+            lockoutSec = vaultCrypto.getLockoutRemainingSeconds()
+        }
+    }
+
+    val canUseBiometric = remember(biometricEnabled) {
+        biometricEnabled &&
+            BiometricManager.from(context)
+                .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.BIOMETRIC_WEAK) ==
+            BiometricManager.BIOMETRIC_SUCCESS
+    }
+
+    fun triggerBiometric() {
+        val activity = context as? FragmentActivity ?: return
+        val executor = ContextCompat.getMainExecutor(context)
+        val prompt = BiometricPrompt(
+            activity,
+            executor,
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    onUnlocked()
+                }
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    if (errorCode != BiometricPrompt.ERROR_USER_CANCELED &&
+                        errorCode != BiometricPrompt.ERROR_NEGATIVE_BUTTON
+                    ) {
+                        errorMsg = errString.toString()
+                    }
+                }
+            },
+        )
+        val info = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("Unlock Private Store")
+            .setSubtitle("Verify your identity to open encrypted files")
+            .setNegativeButtonText("Use PIN")
+            .build()
+        prompt.authenticate(info)
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Row(modifier = Modifier.fillMaxWidth()) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
+            }
+        }
+        Spacer(Modifier.weight(1f))
+
+        Box(
+            modifier = Modifier
+                .size(84.dp)
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.primaryContainer),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Lock,
+                contentDescription = "Locked vault",
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(40.dp),
+            )
+        }
+        Spacer(Modifier.height(16.dp))
+        Text(
+            text = if (isConfigured.value) "Private Store Locked" else "Set Up Private Store",
+            style = MaterialTheme.typography.headlineMedium,
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = if (isConfigured.value) {
+                "AES-256-GCM encrypted vault. Enter your PIN to unlock."
+            } else {
+                "Create a PIN (4+ digits/characters). Stored strictly as a salted PBKDF2 hash — never plain text."
+            },
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        Spacer(Modifier.height(24.dp))
+
+        OutlinedTextField(
+            value = pinInput,
+            onValueChange = { if (it.length <= 24) pinInput = it; errorMsg = null },
+            label = { Text(if (isConfigured.value) "Enter Vault PIN" else "Create PIN") },
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+            singleLine = true,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("vault_pin_input"),
+        )
+
+        if (!isConfigured.value) {
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
+                value = confirmPin,
+                onValueChange = { if (it.length <= 24) confirmPin = it; errorMsg = null },
+                label = { Text("Confirm PIN") },
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+
+        if (lockoutSec > 0L) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = "Too many failed attempts. Try again in ${lockoutSec}s.",
+                style = MaterialTheme.typography.bodySmall,
+                color = RoseError,
+            )
+        } else if (errorMsg != null) {
+            Spacer(Modifier.height(8.dp))
+            Text(errorMsg!!, style = MaterialTheme.typography.bodySmall, color = RoseError)
+        }
+
+        Spacer(Modifier.height(18.dp))
+
+        Button(
+            onClick = {
+                if (!isConfigured.value) {
+                    when {
+                        pinInput.length < 4 -> errorMsg = "PIN must be at least 4 characters."
+                        pinInput != confirmPin -> errorMsg = "PINs do not match."
+                        else -> {
+                            vaultCrypto.setupOrChangePin(pinInput)
+                            isConfigured.value = true
+                            pinInput = ""
+                            confirmPin = ""
+                            onUnlocked()
+                        }
+                    }
+                } else {
+                    when (val res = vaultCrypto.verifyPin(pinInput)) {
+                        PinVerifyResult.Success -> {
+                            pinInput = ""
+                            onUnlocked()
+                        }
+                        is PinVerifyResult.Invalid -> {
+                            pinInput = ""
+                            errorMsg = "Incorrect PIN (${res.attemptsRemaining} attempt(s) left before cooldown)."
+                        }
+                        is PinVerifyResult.LockedOut -> {
+                            pinInput = ""
+                            lockoutSec = res.remainingSeconds
+                        }
+                    }
+                }
+            },
+            enabled = lockoutSec == 0L && pinInput.isNotEmpty(),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(50.dp)
+                .testTag("vault_unlock_button"),
+        ) {
+            Text(if (isConfigured.value) "Unlock Vault" else "Create & Unlock")
+        }
+
+        if (isConfigured.value && canUseBiometric) {
+            Spacer(Modifier.height(10.dp))
+            OutlinedButton(
+                onClick = ::triggerBiometric,
+                enabled = lockoutSec == 0L,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth().height(48.dp),
+            ) {
+                Icon(Icons.Rounded.Fingerprint, contentDescription = null, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Unlock with Biometrics")
+            }
+        }
+
+        Spacer(Modifier.weight(1f))
+        Text(
+            text = "Private Store protects against ordinary access by other apps and MediaStore indexing. It does not guarantee protection against rooted devices or compromised operating systems.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}

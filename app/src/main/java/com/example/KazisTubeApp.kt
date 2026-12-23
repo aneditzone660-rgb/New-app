@@ -2,13 +2,19 @@ package com.example
 
 import android.app.Application
 import com.example.data.db.KazisTubeDatabase
+import com.example.data.db.KazisWorkspaceDatabase
 import com.example.data.repository.KazisRepository
+import com.example.discovery.FreeVideoDiscoveryService
 import com.example.download.KazisDownloadManager
 import com.example.media.MediaExtractorEngine
+import com.example.vault.VaultCryptoManager
 
 class KazisTubeApp : Application() {
 
     lateinit var database: KazisTubeDatabase
+        private set
+
+    lateinit var workspaceDatabase: KazisWorkspaceDatabase
         private set
 
     lateinit var repository: KazisRepository
@@ -20,11 +26,20 @@ class KazisTubeApp : Application() {
     lateinit var downloadManager: KazisDownloadManager
         private set
 
+    lateinit var discoveryService: FreeVideoDiscoveryService
+        private set
+
+    lateinit var vaultCrypto: VaultCryptoManager
+        private set
+
     override fun onCreate() {
         super.onCreate()
         database = KazisTubeDatabase.getInstance(this)
-        repository = KazisRepository(database)
+        workspaceDatabase = KazisWorkspaceDatabase.getInstance(this)
+        repository = KazisRepository(database, workspaceDatabase)
         extractorEngine = MediaExtractorEngine()
+        discoveryService = FreeVideoDiscoveryService(extractorEngine.okHttpClient)
+        vaultCrypto = VaultCryptoManager(this)
         downloadManager = KazisDownloadManager(
             context = this,
             repository = repository,

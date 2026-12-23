@@ -322,6 +322,7 @@ fun DetectionResultsSheet(
 fun FormatSelectionSheet(
     media: DetectedMedia,
     defaultLocation: DownloadLocation,
+    defaultTreeUri: String = "",
     onStartDownload: (MediaFormatOption, String, DownloadLocation) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -459,11 +460,15 @@ fun FormatSelectionSheet(
             )
 
             // Download Location selector
+            val availableLocations = remember(defaultTreeUri) {
+                if (defaultTreeUri.isNotBlank()) DownloadLocation.entries
+                else DownloadLocation.entries.filter { it != DownloadLocation.SAF_TREE }
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                DownloadLocation.entries.forEach { loc ->
+                availableLocations.forEach { loc ->
                     val chosen = location == loc
                     Surface(
                         shape = MaterialTheme.shapes.small,
@@ -490,7 +495,11 @@ fun FormatSelectionSheet(
                                 modifier = Modifier.size(16.dp),
                             )
                             Text(
-                                text = if (loc == DownloadLocation.PUBLIC_DOWNLOADS) "Downloads" else "App Private",
+                                text = when (loc) {
+                                    DownloadLocation.PUBLIC_DOWNLOADS -> "Downloads"
+                                    DownloadLocation.APP_PRIVATE -> "Private"
+                                    DownloadLocation.SAF_TREE -> "Custom"
+                                },
                                 style = MaterialTheme.typography.labelLarge,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,

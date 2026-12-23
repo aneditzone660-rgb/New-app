@@ -5,7 +5,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -21,13 +20,15 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Download
-import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Language
+import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
@@ -41,6 +42,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -51,12 +53,17 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.db.DownloadEntity
 import com.example.download.DownloadForegroundService
 import com.example.download.DownloadStorageHelper
+import com.example.gallery.GallerySortMode
+import com.example.ui.ActiveOverlay
 import com.example.ui.KazisTubeViewModel
-import com.example.ui.LibrarySubScreen
 import com.example.ui.MainNavTab
 import com.example.ui.components.ConfirmDeleteDialog
 import com.example.ui.screens.AboutScreen
@@ -65,15 +72,20 @@ import com.example.ui.screens.BrowserScreen
 import com.example.ui.screens.BrowsingHistoryScreen
 import com.example.ui.screens.DetectionResultsSheet
 import com.example.ui.screens.DownloadsScreen
+import com.example.ui.screens.FileManagerScreen
 import com.example.ui.screens.FormatSelectionSheet
+import com.example.ui.screens.GalleryScreen
 import com.example.ui.screens.HomeScreen
-import com.example.ui.screens.LibraryHubScreen
+import com.example.ui.screens.PrivateStoreScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.KazisTubeTheme
 import com.example.ui.theme.ThemeMode
 import com.example.util.UrlAndFormatUtils
 
-class MainActivity : ComponentActivity() {
+/**
+ * Extends FragmentActivity so AndroidX BiometricPrompt can authenticate Private Store access.
+ */
+class MainActivity : FragmentActivity() {
 
     private val viewModel: KazisTubeViewModel by viewModels()
 
@@ -111,13 +123,32 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    // Auto-lock Private Store and wipe decrypted temp previews whenever app backgrounds
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                viewModel.onAppBackgrounded()
+            } else if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.checkInactivityTimeout()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val themeMode = remember(settings.themeMode) {
         runCatching { ThemeMode.valueOf(settings.themeMode) }.getOrDefault(ThemeMode.DARK)
     }
+    val gallerySortMode = remember(settings.gallerySortMode) {
+        runCatching { GallerySortMode.valueOf(settings.gallerySortMode) }.getOrDefault(GallerySortMode.NEWEST)
+    }
 
     val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
-    val librarySubScreen by viewModel.librarySubScreen.collectAsStateWithLifecycle()
+    val activeOverlay by viewModel.activeOverlay.collectAsStateWithLifecycle()
+    val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
     val tabs by viewModel.tabs.collectAsStateWithLifecycle()
     val activeTabId by viewModel.activeTabId.collectAsStateWithLifecycle()
     val allDownloads by viewModel.allDownloads.collectAsStateWithLifecycle()
@@ -125,6 +156,22 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
     val downloadHistory by viewModel.downloadHistory.collectAsStateWithLifecycle()
     val bookmarks by viewModel.bookmarks.collectAsStateWithLifecycle()
     val history by viewModel.history.collectAsStateWithLifecycle()
+    val recentlyWatched by viewModel.recentlyWatched.collectAsStateWithLifecycle()
+    val galleryAlbums by viewModel.galleryAlbums.collectAsStateWithLifecycle()
+    val galleryAlbumItems by viewModel.galleryAlbumItems.collectAsStateWithLifecycle()
+    val galleryFavoriteUris by viewModel.galleryFavoriteUris.collectAsStateWithLifecycle()
+    val vaultItems by viewModel.vaultItems.collectAsStateWithLifecycle()
+    val isVaultUnlocked by viewModel.isVaultUnlocked.collectAsStateWithLifecycle()
+    val savedFolders by viewModel.savedFolders.collectAsStateWithLifecycle()
+    val storageStats by viewModel.storageStats.collectAsStateWithLifecycle()
+
+    val selectedCategory by viewModel.selectedCategory.collectAsStateWithLifecycle()
+    val discoveryVideos by viewModel.discoveryVideos.collectAsStateWithLifecycle()
+    val discoveryLoading by viewModel.discoveryLoading.collectAsStateWithLifecycle()
+    val discoveryError by viewModel.discoveryError.collectAsStateWithLifecycle()
+    val discoveryHasMore by viewModel.discoveryHasMore.collectAsStateWithLifecycle()
+    val discoveryActiveSources by viewModel.discoveryActiveSources.collectAsStateWithLifecycle()
+
     val isAnalyzing by viewModel.isAnalyzing.collectAsStateWithLifecycle()
     val detectionSheetVisible by viewModel.detectionSheetVisible.collectAsStateWithLifecycle()
     val lastExtractionResult by viewModel.lastExtractionResult.collectAsStateWithLifecycle()
@@ -160,6 +207,7 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
 
     val activeTab = tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
     val isCurrentBookmarked = bookmarks.any { it.url == activeTab.url }
+    val showBottomBar = activeOverlay == ActiveOverlay.NONE
 
     KazisTubeTheme(themeMode = themeMode) {
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -169,7 +217,7 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
                 contentWindowInsets = WindowInsets.safeDrawing,
                 snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
                 bottomBar = {
-                    if (!useRail) {
+                    if (!useRail && showBottomBar) {
                         NavigationBar(
                             containerColor = MaterialTheme.colorScheme.surface,
                             tonalElevation = 3.dp,
@@ -179,7 +227,7 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
                                 NavigationBarItem(
                                     selected = selected,
                                     onClick = { viewModel.selectTab(tab) },
-                                    label = { Text(tab.label) },
+                                    label = { Text(tab.label, maxLines = 1) },
                                     icon = {
                                         NavTabIcon(
                                             tab = tab,
@@ -200,7 +248,7 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
                         .fillMaxSize()
                         .padding(innerPadding),
                 ) {
-                    if (useRail) {
+                    if (useRail && showBottomBar) {
                         NavigationRail(
                             containerColor = MaterialTheme.colorScheme.surface,
                             modifier = Modifier.windowInsetsPadding(WindowInsets.safeDrawing),
@@ -226,102 +274,174 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
                     }
 
                     Box(modifier = Modifier.weight(1f).fillMaxSize()) {
-                        when (selectedTab) {
-                            MainNavTab.HOME -> HomeScreen(
-                                recentDownloads = allDownloads,
-                                activeCount = activeDownloads.size,
-                                onOpenUrlInBrowser = { input -> viewModel.navigateFromInput(input, true) },
-                                onDetectDirectLink = { link -> viewModel.analyzeDirectUrl(link) },
-                                onOpenBrowserTab = { viewModel.selectTab(MainNavTab.BROWSER) },
-                                onOpenDownloads = { viewModel.selectTab(MainNavTab.DOWNLOADS) },
-                                onOpenBookmarks = { viewModel.openLibrarySubScreen(LibrarySubScreen.BOOKMARKS) },
-                                onOpenHistory = { viewModel.openLibrarySubScreen(LibrarySubScreen.HISTORY) },
-                                onOpenSettings = { viewModel.openLibrarySubScreen(LibrarySubScreen.SETTINGS) },
-                                onPauseDownload = viewModel::pauseDownload,
-                                onResumeDownload = viewModel::resumeDownload,
-                                onCancelDownload = viewModel::cancelDownload,
-                                onRetryDownload = viewModel::retryDownload,
-                                onOpenFile = { entity -> openDownloadedFile(context, entity, viewModel) },
-                                onShareFile = { entity -> shareDownloadedFile(context, entity, viewModel) },
-                                onRequestDelete = { deleteCandidate = it },
+                        when (activeOverlay) {
+                            ActiveOverlay.FILE_MANAGER -> FileManagerScreen(
+                                savedFolders = savedFolders,
+                                defaultTreeUri = settings.defaultTreeUri,
+                                onAddSavedFolder = viewModel::addSavedFolder,
+                                onRemoveSavedFolder = viewModel::removeSavedFolder,
+                                onSetDefaultDownloadFolder = viewModel::setDefaultDownloadFolder,
+                                onBack = viewModel::closeOverlay,
+                                onShowMessage = viewModel::emitMessage,
                             )
 
-                            MainNavTab.BROWSER -> BrowserScreen(
-                                tabs = tabs,
-                                activeTabId = activeTabId,
-                                homeUrl = settings.homeUrl.ifBlank { settings.searchEngineEnum.homeUrl },
-                                isCurrentBookmarked = isCurrentBookmarked,
-                                autoDetectEnabled = settings.autoDetectMedia,
-                                navigationCommand = viewModel.navigationCommand,
-                                manualScanRequest = viewModel.manualScanRequest,
-                                onNavigateInput = { input -> viewModel.navigateFromInput(input, false) },
-                                onCreateTab = viewModel::createNewTab,
-                                onSwitchTab = viewModel::switchTab,
-                                onCloseTab = viewModel::closeTab,
-                                onPageStarted = viewModel::onTabPageStarted,
-                                onProgressChanged = viewModel::onTabProgressChanged,
-                                onPageFinished = viewModel::onTabPageFinished,
-                                onPageError = viewModel::onTabError,
-                                onAutoNetworkMedia = viewModel::onAutoNetworkMediaDetected,
-                                onDomMediaPayload = { id, json -> viewModel.onDomMediaPayload(id, json) },
-                                onManualScanTrigger = viewModel::triggerManualBrowserScan,
-                                onManualScanResult = viewModel::onManualScanResult,
-                                onOpenDetectedSheet = viewModel::openDetectedForCurrentTab,
-                                onToggleBookmark = viewModel::toggleBookmarkForCurrentTab,
-                                onToggleDesktopMode = viewModel::toggleDesktopMode,
-                                onToggleAutoDetect = {
-                                    viewModel.updateSettings { it.copy(autoDetectMedia = !it.autoDetectMedia) }
-                                },
-                                onClearCache = { viewModel.clearWebCache(context) },
-                                onGoHomeScreen = { viewModel.selectTab(MainNavTab.HOME) },
+                            ActiveOverlay.PRIVATE_STORE -> PrivateStoreScreen(
+                                vaultCrypto = viewModel.vaultCrypto,
+                                items = vaultItems,
+                                isUnlocked = isVaultUnlocked,
+                                biometricEnabled = settings.biometricEnabled,
+                                onUnlockSuccess = viewModel::unlockVault,
+                                onLockVault = viewModel::lockVault,
+                                onImportCompleted = viewModel::onVaultItemImported,
+                                onRenameItem = viewModel::renameVaultItem,
+                                onDeleteItem = viewModel::deleteVaultItem,
+                                onUserActivity = viewModel::recordVaultActivity,
+                                onBack = viewModel::closeOverlay,
+                                onShowMessage = viewModel::emitMessage,
                             )
 
-                            MainNavTab.DOWNLOADS -> DownloadsScreen(
-                                activeDownloads = activeDownloads,
-                                historyDownloads = downloadHistory,
-                                onPause = viewModel::pauseDownload,
-                                onResume = viewModel::resumeDownload,
-                                onCancel = viewModel::cancelDownload,
-                                onRetry = viewModel::retryDownload,
-                                onOpen = { entity -> openDownloadedFile(context, entity, viewModel) },
-                                onShare = { entity -> shareDownloadedFile(context, entity, viewModel) },
-                                onRequestDelete = { deleteCandidate = it },
-                                onClearHistory = viewModel::clearDownloadHistory,
-                                onGoToBrowser = { viewModel.selectTab(MainNavTab.BROWSER) },
+                            ActiveOverlay.BOOKMARKS -> BookmarksScreen(
+                                bookmarks = bookmarks,
+                                onBack = viewModel::closeOverlay,
+                                onOpenUrl = { url -> viewModel.navigateFromInput(url, true) },
+                                onDelete = viewModel::removeBookmark,
                             )
 
-                            MainNavTab.LIBRARY -> when (librarySubScreen) {
-                                LibrarySubScreen.HUB -> LibraryHubScreen(
-                                    bookmarksCount = bookmarks.size,
-                                    historyCount = history.size,
-                                    onNavigate = { viewModel.openLibrarySubScreen(it) },
+                            ActiveOverlay.HISTORY -> BrowsingHistoryScreen(
+                                history = history,
+                                onBack = viewModel::closeOverlay,
+                                onOpenUrl = { url -> viewModel.navigateFromInput(url, true) },
+                                onDeleteItem = viewModel::deleteHistoryItem,
+                                onClearAll = viewModel::clearBrowsingHistory,
+                            )
+
+                            ActiveOverlay.ABOUT -> AboutScreen(
+                                onBack = viewModel::closeOverlay,
+                            )
+
+                            ActiveOverlay.NONE -> when (selectedTab) {
+                                MainNavTab.HOME -> HomeScreen(
+                                    recentDownloads = allDownloads,
+                                    recentlyWatched = recentlyWatched,
+                                    activeCount = activeDownloads.size,
+                                    selectedCategory = selectedCategory,
+                                    discoveryVideos = discoveryVideos,
+                                    discoveryLoading = discoveryLoading,
+                                    discoveryError = discoveryError,
+                                    discoveryHasMore = discoveryHasMore,
+                                    discoveryActiveSources = discoveryActiveSources,
+                                    onSelectCategory = viewModel::selectDiscoveryCategory,
+                                    onSearchVideos = viewModel::searchDiscovery,
+                                    onRefreshDiscovery = viewModel::refreshDiscovery,
+                                    onLoadMoreDiscovery = viewModel::loadMoreDiscovery,
+                                    onWatchDiscovered = viewModel::openDiscoveredVideo,
+                                    onDownloadDiscovered = viewModel::downloadDiscoveredVideo,
+                                    onOpenRecentlyWatched = viewModel::openRecentlyWatched,
+                                    onOpenUrlInBrowser = { input -> viewModel.navigateFromInput(input, true) },
+                                    onDetectDirectLink = { link -> viewModel.analyzeDirectUrl(link) },
+                                    onOpenBrowserTab = { viewModel.selectTab(MainNavTab.BROWSER) },
+                                    onOpenDownloads = { viewModel.selectTab(MainNavTab.DOWNLOADS) },
+                                    onOpenGallery = { viewModel.selectTab(MainNavTab.GALLERY) },
+                                    onOpenFileManager = { viewModel.openOverlay(ActiveOverlay.FILE_MANAGER) },
+                                    onOpenPrivateStore = { viewModel.openOverlay(ActiveOverlay.PRIVATE_STORE) },
+                                    onPauseDownload = viewModel::pauseDownload,
+                                    onResumeDownload = viewModel::resumeDownload,
+                                    onCancelDownload = viewModel::cancelDownload,
+                                    onRetryDownload = viewModel::retryDownload,
+                                    onOpenFile = { entity -> openDownloadedFile(context, entity, viewModel) },
+                                    onShareFile = { entity -> shareDownloadedFile(context, entity, viewModel) },
+                                    onRequestDelete = { deleteCandidate = it },
                                 )
-                                LibrarySubScreen.BOOKMARKS -> BookmarksScreen(
-                                    bookmarks = bookmarks,
-                                    onBack = { viewModel.openLibrarySubScreen(LibrarySubScreen.HUB) },
-                                    onOpenUrl = { url -> viewModel.navigateFromInput(url, true) },
-                                    onDelete = viewModel::removeBookmark,
-                                )
-                                LibrarySubScreen.HISTORY -> BrowsingHistoryScreen(
-                                    history = history,
-                                    onBack = { viewModel.openLibrarySubScreen(LibrarySubScreen.HUB) },
-                                    onOpenUrl = { url -> viewModel.navigateFromInput(url, true) },
-                                    onDeleteItem = viewModel::deleteHistoryItem,
-                                    onClearAll = viewModel::clearBrowsingHistory,
-                                )
-                                LibrarySubScreen.SETTINGS -> SettingsScreen(
-                                    settings = settings,
-                                    backendTestState = backendTestState,
-                                    onBack = { viewModel.openLibrarySubScreen(LibrarySubScreen.HUB) },
-                                    onUpdateSettings = viewModel::updateSettings,
-                                    onSetTheme = viewModel::setThemeMode,
-                                    onSetSearchEngine = viewModel::setSearchEngine,
-                                    onTestBackend = viewModel::testExtractorBackend,
+
+                                MainNavTab.BROWSER -> BrowserScreen(
+                                    tabs = tabs,
+                                    activeTabId = activeTabId,
+                                    homeUrl = settings.homeUrl.ifBlank { settings.searchEngineEnum.homeUrl },
+                                    isOnline = isOnline,
+                                    isCurrentBookmarked = isCurrentBookmarked,
+                                    autoDetectEnabled = settings.autoDetectMedia,
+                                    navigationCommand = viewModel.navigationCommand,
+                                    manualScanRequest = viewModel.manualScanRequest,
+                                    onNavigateInput = { input -> viewModel.navigateFromInput(input, false) },
+                                    onCreateTab = viewModel::createNewTab,
+                                    onSwitchTab = viewModel::switchTab,
+                                    onCloseTab = viewModel::closeTab,
+                                    onPageStarted = viewModel::onTabPageStarted,
+                                    onProgressChanged = viewModel::onTabProgressChanged,
+                                    onPageFinished = viewModel::onTabPageFinished,
+                                    onPageError = viewModel::onTabError,
+                                    onAutoNetworkMedia = viewModel::onAutoNetworkMediaDetected,
+                                    onDomMediaPayload = { id, json -> viewModel.onDomMediaPayload(id, json) },
+                                    onManualScanTrigger = viewModel::triggerManualBrowserScan,
+                                    onManualScanResult = viewModel::onManualScanResult,
+                                    onOpenDetectedSheet = viewModel::openDetectedForCurrentTab,
+                                    onToggleBookmark = viewModel::toggleBookmarkForCurrentTab,
+                                    onToggleDesktopMode = viewModel::toggleDesktopMode,
+                                    onToggleAutoDetect = {
+                                        viewModel.updateSettings { it.copy(autoDetectMedia = !it.autoDetectMedia) }
+                                    },
                                     onClearCache = { viewModel.clearWebCache(context) },
+                                    onGoHomeScreen = { viewModel.selectTab(MainNavTab.HOME) },
                                 )
-                                LibrarySubScreen.ABOUT -> AboutScreen(
-                                    onBack = { viewModel.openLibrarySubScreen(LibrarySubScreen.HUB) },
+
+                                MainNavTab.DOWNLOADS -> DownloadsScreen(
+                                    activeDownloads = activeDownloads,
+                                    historyDownloads = downloadHistory,
+                                    onPause = viewModel::pauseDownload,
+                                    onResume = viewModel::resumeDownload,
+                                    onCancel = viewModel::cancelDownload,
+                                    onRetry = viewModel::retryDownload,
+                                    onOpen = { entity -> openDownloadedFile(context, entity, viewModel) },
+                                    onShare = { entity -> shareDownloadedFile(context, entity, viewModel) },
+                                    onRequestDelete = { deleteCandidate = it },
+                                    onClearHistory = viewModel::clearDownloadHistory,
+                                    onGoToBrowser = { viewModel.selectTab(MainNavTab.BROWSER) },
                                 )
+
+                                MainNavTab.GALLERY -> GalleryScreen(
+                                    albums = galleryAlbums,
+                                    albumItems = galleryAlbumItems,
+                                    favoriteUris = galleryFavoriteUris,
+                                    sortMode = gallerySortMode,
+                                    onChangeSortMode = viewModel::setGallerySortMode,
+                                    onToggleFavorite = viewModel::toggleGalleryFavorite,
+                                    onCreateAlbum = viewModel::createGalleryAlbum,
+                                    onRenameAlbum = viewModel::renameGalleryAlbum,
+                                    onDeleteAlbum = viewModel::deleteGalleryAlbum,
+                                    onAddItemsToAlbum = viewModel::addItemsToGalleryAlbum,
+                                    onShowMessage = viewModel::emitMessage,
+                                )
+
+                                MainNavTab.SETTINGS -> {
+                                    val decryptedKeys = remember(
+                                        settings.pexelsApiKeyEnc,
+                                        settings.pixabayApiKeyEnc,
+                                        settings.youtubeApiKeyEnc,
+                                    ) { viewModel.getDecryptedDiscoveryKeys() }
+                                    SettingsScreen(
+                                        settings = settings,
+                                        storageStats = storageStats,
+                                        backendTestState = backendTestState,
+                                        vaultCrypto = viewModel.vaultCrypto,
+                                        isVaultUnlocked = isVaultUnlocked,
+                                        bookmarksCount = bookmarks.size,
+                                        historyCount = history.size,
+                                        decryptedKeys = decryptedKeys,
+                                        onUpdateSettings = viewModel::updateSettings,
+                                        onSetTheme = viewModel::setThemeMode,
+                                        onSetSearchEngine = viewModel::setSearchEngine,
+                                        onSaveDiscoveryKeys = viewModel::saveDiscoveryApiKeys,
+                                        onTestBackend = viewModel::testExtractorBackend,
+                                        onLockVaultNow = viewModel::lockVault,
+                                        onClearCache = { viewModel.clearWebCache(context) },
+                                        onOpenBookmarks = { viewModel.openOverlay(ActiveOverlay.BOOKMARKS) },
+                                        onOpenHistory = { viewModel.openOverlay(ActiveOverlay.HISTORY) },
+                                        onOpenFileManager = { viewModel.openOverlay(ActiveOverlay.FILE_MANAGER) },
+                                        onOpenPrivateStore = { viewModel.openOverlay(ActiveOverlay.PRIVATE_STORE) },
+                                        onOpenAbout = { viewModel.openOverlay(ActiveOverlay.ABOUT) },
+                                        onShowMessage = viewModel::emitMessage,
+                                    )
+                                }
                             }
                         }
                     }
@@ -343,7 +463,7 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
                     }
                 },
                 onSelectMedia = viewModel::openFormatSelection,
-                onOpenSettings = { viewModel.openLibrarySubScreen(LibrarySubScreen.SETTINGS) },
+                onOpenSettings = { viewModel.selectTab(MainNavTab.SETTINGS) },
                 onDismiss = viewModel::dismissDetectionSheet,
             )
         }
@@ -353,6 +473,7 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
             FormatSelectionSheet(
                 media = media,
                 defaultLocation = settings.defaultLocationEnum,
+                defaultTreeUri = settings.defaultTreeUri,
                 onStartDownload = { fmt, name, loc ->
                     viewModel.startDownload(media, fmt, name, loc)
                 },
@@ -386,7 +507,8 @@ private fun NavTabIcon(
         MainNavTab.HOME -> if (selected) Icons.Rounded.Home else Icons.Outlined.Home
         MainNavTab.BROWSER -> if (selected) Icons.Rounded.Language else Icons.Outlined.Language
         MainNavTab.DOWNLOADS -> if (selected) Icons.Rounded.Download else Icons.Outlined.Download
-        MainNavTab.LIBRARY -> if (selected) Icons.Rounded.Folder else Icons.Outlined.Folder
+        MainNavTab.GALLERY -> if (selected) Icons.Rounded.PhotoLibrary else Icons.Outlined.PhotoLibrary
+        MainNavTab.SETTINGS -> if (selected) Icons.Rounded.Settings else Icons.Outlined.Settings
     }
     val badgeCount = when (tab) {
         MainNavTab.DOWNLOADS -> activeDownloadCount

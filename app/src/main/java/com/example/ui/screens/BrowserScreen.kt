@@ -8,7 +8,9 @@ import android.net.http.SslError
 import android.os.Build
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -55,6 +57,7 @@ import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
@@ -100,6 +103,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.example.media.MediaExtractorEngine
 import com.example.media.WebMediaDetectorScripts
 import com.example.model.BrowserTab
+import com.example.util.NetworkConnectivityHelper
 import com.example.util.UrlAndFormatUtils
 import kotlinx.coroutines.flow.SharedFlow
 import org.json.JSONObject
@@ -132,6 +136,7 @@ fun BrowserScreen(
     tabs: List<BrowserTab>,
     activeTabId: String,
     homeUrl: String,
+    isOnline: Boolean,
     isCurrentBookmarked: Boolean,
     autoDetectEnabled: Boolean,
     navigationCommand: SharedFlow<Pair<String, String>>,
@@ -143,7 +148,7 @@ fun BrowserScreen(
     onPageStarted: (String, String) -> Unit,
     onProgressChanged: (String, Int) -> Unit,
     onPageFinished: (String, String, String?, Boolean, Boolean) -> Unit,
-    onPageError: (String, String) -> Unit,
+    onPageError: (tabId: String, title: String, message: String, isOffline: Boolean, httpCode: Int) -> Unit,
     onAutoNetworkMedia: (String, String) -> Unit,
     onDomMediaPayload: (String, String) -> Unit,
     onManualScanTrigger: () -> Unit,
@@ -220,11 +225,11 @@ fun BrowserScreen(
         }
     }
 
-    // Sync desktop user-agent dynamically when toggled
+    // Sync desktop user-agent dynamically when toggled (clean standard Chrome UA)
     LaunchedEffect(activeTab.id, activeTab.isDesktopMode) {
         val wv = webViewCache[activeTab.id] ?: return@LaunchedEffect
         val targetUa = if (activeTab.isDesktopMode) {
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 KazisTube/1.0"
+            DESKTOP_CHROME_UA
         } else {
             MediaExtractorEngine.USER_AGENT
         }
@@ -232,6 +237,15 @@ fun BrowserScreen(
             wv.settings.userAgentString = targetUa
             wv.reload()
         }
+    }
+
+    // Auto-clear offline error and offer seamless refresh when network reconnects
+    var wasOffline by remember { mutableStateOf(!isOnline) }
+    LaunchedEffect(isOnline) {
+        if (isOnline && wasOffline && activeTab.errorIsOffline) {
+            webViewCache[activeTab.id]?.reload()
+        }
+        wasOffline = !isOnline
     }
 
     // System back handling: exit fullscreen first, then WebView history, then Home
@@ -436,6 +450,32 @@ fun BrowserScreen(
                         trackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                     )
                 }
+
+                // Subtle non-blocking offline indicator strip
+                AnimatedVisibility(visible = !isOnline) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                Icons.Rounded.WifiOff,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = "Offline — reconnect to load new pages",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -463,7 +503,9 @@ fun BrowserScreen(
                             onPageFinished = { url, title, canBack, canFwd ->
                                 onPageFinished(tabId, url, title, canBack, canFwd)
                             },
-                            onPageError = { err -> onPageError(tabId, err) },
+                            onPageError = { title, message, offline, httpCode ->
+                                onPageError(tabId, title, message, offline, httpCode)
+                            },
                             onMediaRequest = { url -> onAutoNetworkMedia(tabId, url) },
                             onDomMedia = { json -> onDomMediaPayload(tabId, json) },
                             onShowFullscreen = { view, cb ->
@@ -491,8 +533,14 @@ fun BrowserScreen(
                 modifier = Modifier.fillMaxSize(),
             )
 
-            // Error overlay when page fails to load
+            // Honest classified error overlay (never mislabels HTTP/DNS/SSL as "No Internet")
             if (activeTab.errorDescription != null) {
+                val errorIcon = when {
+                    activeTab.errorIsOffline -> Icons.Rounded.WifiOff
+                    activeTab.errorTitle?.contains("Secure", ignoreCase = true) == true ||
+                        activeTab.errorTitle?.contains("SSL", ignoreCase = true) == true -> Icons.Rounded.Lock
+                    else -> Icons.Rounded.ErrorOutline
+                }
                 Surface(
                     color = MaterialTheme.colorScheme.background,
                     modifier = Modifier.fillMaxSize(),
@@ -505,14 +553,28 @@ fun BrowserScreen(
                         verticalArrangement = Arrangement.Center,
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.WifiOff,
+                            imageVector = errorIcon,
                             contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
+                            tint = if (activeTab.errorIsOffline) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
                             modifier = Modifier.size(56.dp),
                         )
                         Spacer(Modifier.height(16.dp))
+                        if (activeTab.errorHttpCode >= 400) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                shape = RoundedCornerShape(999.dp),
+                            ) {
+                                Text(
+                                    text = "HTTP ${activeTab.errorHttpCode}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                                )
+                            }
+                            Spacer(Modifier.height(10.dp))
+                        }
                         Text(
-                            text = "Could not load page",
+                            text = activeTab.errorTitle ?: if (activeTab.errorIsOffline) "No Internet Connection" else "Could Not Load Page",
                             style = MaterialTheme.typography.headlineSmall,
                             color = MaterialTheme.colorScheme.onSurface,
                         )
@@ -524,7 +586,10 @@ fun BrowserScreen(
                         )
                         Spacer(Modifier.height(20.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Button(onClick = { webViewCache[activeTab.id]?.reload() }) {
+                            Button(
+                                onClick = { webViewCache[activeTab.id]?.reload() },
+                                modifier = Modifier.testTag("browser_error_retry_button"),
+                            ) {
                                 Text("Retry")
                             }
                             Button(onClick = { onNavigateInput(homeUrl) }) {
@@ -745,6 +810,9 @@ fun BrowserScreen(
     }
 }
 
+private const val DESKTOP_CHROME_UA =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
 @SuppressLint("SetJavaScriptEnabled")
 private fun createConfiguredWebView(
     context: android.content.Context,
@@ -754,17 +822,25 @@ private fun createConfiguredWebView(
     onPageStarted: (String) -> Unit,
     onProgress: (Int) -> Unit,
     onPageFinished: (String, String?, Boolean, Boolean) -> Unit,
-    onPageError: (String) -> Unit,
+    onPageError: (title: String, message: String, isOffline: Boolean, httpCode: Int) -> Unit,
     onMediaRequest: (String) -> Unit,
     onDomMedia: (String) -> Unit,
     onShowFullscreen: (View, WebChromeClient.CustomViewCallback) -> Unit,
     onHideFullscreen: () -> Unit,
 ): WebView {
     return WebView(context).apply {
+        // Enable cookies & third-party cookies so modern sites, sessions & media CDNs function properly
+        runCatching {
+            val cm = CookieManager.getInstance()
+            cm.setAcceptCookie(true)
+            cm.setAcceptThirdPartyCookies(this, true)
+        }
+
         settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
             databaseEnabled = true
+            cacheMode = WebSettings.LOAD_DEFAULT
             loadWithOverviewMode = true
             useWideViewPort = true
             builtInZoomControls = true
@@ -777,14 +853,14 @@ private fun createConfiguredWebView(
                 safeBrowsingEnabled = true
             }
             userAgentString = if (desktopMode) {
-                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 KazisTube/1.0"
+                DESKTOP_CHROME_UA
             } else {
                 MediaExtractorEngine.USER_AGENT
             }
         }
 
         addJavascriptInterface(
-            ValidatedMediaBridge(tabId) { id, payload ->
+            ValidatedMediaBridge(tabId) { _, payload ->
                 post { onDomMedia(payload) }
             },
             "KazisMediaBridge",
@@ -827,8 +903,38 @@ private fun createConfiguredWebView(
             ) {
                 super.onReceivedError(view, request, error)
                 if (request?.isForMainFrame == true) {
-                    val desc = error?.description?.toString().orEmpty().ifBlank { "Unable to reach website." }
-                    onPageError(desc)
+                    val code = error?.errorCode ?: WebViewClient.ERROR_UNKNOWN
+                    val rawDesc = error?.description?.toString().orEmpty()
+                    // Ignore transient navigation cancellations during redirects (ERR_ABORTED)
+                    if (rawDesc.contains("ERR_ABORTED", ignoreCase = true) ||
+                        code == WebViewClient.ERROR_REDIRECT_LOOP && rawDesc.isBlank()
+                    ) {
+                        return
+                    }
+                    val online = NetworkConnectivityHelper.isInternetAvailable(context)
+                    val (title, message) = NetworkConnectivityHelper.describeWebViewError(code, rawDesc, online)
+                    onPageError(title, message, !online, 0)
+                }
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                errorResponse: WebResourceResponse?,
+            ) {
+                super.onReceivedHttpError(view, request, errorResponse)
+                val status = errorResponse?.statusCode ?: 0
+                if (request?.isForMainFrame == true && status >= 400) {
+                    val reason = errorResponse?.reasonPhrase?.takeIf { it.isNotBlank() } ?: "Server error"
+                    val message = when (status) {
+                        401 -> "This website requires sign-in (HTTP 401)."
+                        403 -> "Access denied by website (HTTP 403). It may block automated requests or require login."
+                        404 -> "The requested page could not be found (HTTP 404)."
+                        429 -> "Too many requests sent to this site (HTTP 429). Wait a moment and retry."
+                        in 500..599 -> "The website is experiencing server trouble (HTTP $status — $reason)."
+                        else -> "The website returned HTTP $status ($reason)."
+                    }
+                    onPageError("HTTP Error $status", message, false, status)
                 }
             }
 
@@ -839,7 +945,25 @@ private fun createConfiguredWebView(
             ) {
                 // Security requirement: NEVER bypass or ignore SSL certificate verification errors.
                 handler?.cancel()
-                onPageError("Blocked unsafe SSL certificate on this website.")
+                onPageError(
+                    "Secure Connection Blocked",
+                    "SSL certificate verification failed. KazisTube strictly blocks untrusted certificates.",
+                    false,
+                    0,
+                )
+            }
+
+            override fun onRenderProcessGone(
+                view: WebView?,
+                detail: RenderProcessGoneDetail?,
+            ): Boolean {
+                onPageError(
+                    "Tab Reload Needed",
+                    "The browser renderer stopped unexpectedly. Tap Retry to reload this page safely.",
+                    false,
+                    0,
+                )
+                return true
             }
         }
 

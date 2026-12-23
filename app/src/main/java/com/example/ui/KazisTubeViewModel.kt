@@ -2,6 +2,8 @@ package com.example.ui
 
 import android.app.Application
 import android.content.Context
+import android.os.Environment
+import android.os.StatFs
 import android.webkit.WebStorage
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -10,15 +12,26 @@ import com.example.data.db.AppSettingsEntity
 import com.example.data.db.BookmarkEntity
 import com.example.data.db.DownloadEntity
 import com.example.data.db.DownloadLocation
+import com.example.data.db.GalleryAlbumEntity
+import com.example.data.db.GalleryAlbumItemEntity
 import com.example.data.db.HistoryEntity
+import com.example.data.db.RecentlyWatchedEntity
+import com.example.data.db.SavedFolderEntity
 import com.example.data.db.SearchEngine
+import com.example.data.db.VaultItemEntity
+import com.example.discovery.DiscoveredVideo
+import com.example.discovery.DiscoveryCategory
+import com.example.gallery.GallerySortMode
 import com.example.model.BrowserTab
 import com.example.model.DetectedMedia
 import com.example.model.DetectionSource
 import com.example.model.ExtractionResult
 import com.example.model.MediaFormatOption
+import com.example.model.MediaKind
 import com.example.ui.theme.ThemeMode
+import com.example.util.NetworkConnectivityHelper
 import com.example.util.UrlAndFormatUtils
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -26,24 +39,29 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.File
 import java.util.UUID
 
 enum class MainNavTab(val label: String) {
     HOME("Home"),
     BROWSER("Browser"),
     DOWNLOADS("Downloads"),
-    LIBRARY("Library"),
+    GALLERY("Gallery"),
+    SETTINGS("Settings"),
 }
 
-enum class LibrarySubScreen {
-    HUB,
+enum class ActiveOverlay {
+    NONE,
+    FILE_MANAGER,
+    PRIVATE_STORE,
     BOOKMARKS,
     HISTORY,
-    SETTINGS,
     ABOUT,
 }
 
@@ -54,12 +72,28 @@ sealed class BackendTestState {
     data class Error(val message: String) : BackendTestState()
 }
 
+data class StorageStats(
+    val freeDeviceBytes: Long = 0L,
+    val totalDeviceBytes: Long = 0L,
+    val downloadsBytes: Long = 0L,
+    val vaultEncryptedBytes: Long = 0L,
+    val cacheBytes: Long = 0L,
+)
+
+data class DecryptedDiscoveryKeys(
+    val pexels: String = "",
+    val pixabay: String = "",
+    val youtube: String = "",
+)
+
 class KazisTubeViewModel(application: Application) : AndroidViewModel(application) {
 
     private val app = application as KazisTubeApp
     private val repository = app.repository
     private val extractor = app.extractorEngine
     private val downloadManager = app.downloadManager
+    private val discoveryService = app.discoveryService
+    val vaultCrypto = app.vaultCrypto
 
     val settings: StateFlow<AppSettingsEntity> = repository.settings.stateIn(
         scope = viewModelScope,
@@ -97,11 +131,62 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
         initialValue = emptyList(),
     )
 
+    val recentlyWatched: StateFlow<List<RecentlyWatchedEntity>> = repository.recentlyWatched.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList(),
+    )
+
+    val galleryAlbums: StateFlow<List<GalleryAlbumEntity>> = repository.galleryAlbums.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList(),
+    )
+
+    val galleryAlbumItems: StateFlow<List<GalleryAlbumItemEntity>> = repository.galleryAlbumItems.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList(),
+    )
+
+    val galleryFavoriteUris: StateFlow<Set<String>> = repository.galleryFavoriteUris
+        .map { it.toSet() }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = emptySet(),
+        )
+
+    val vaultItems: StateFlow<List<VaultItemEntity>> = repository.vaultItems.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList(),
+    )
+
+    val vaultTotalSizeBytes: StateFlow<Long> = repository.vaultTotalSizeBytes.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = 0L,
+    )
+
+    val savedFolders: StateFlow<List<SavedFolderEntity>> = repository.savedFolders.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList(),
+    )
+
+    val isOnline: StateFlow<Boolean> = NetworkConnectivityHelper.observeConnectivity(application)
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = NetworkConnectivityHelper.isInternetAvailable(application),
+        )
+
     private val _selectedTab = MutableStateFlow(MainNavTab.HOME)
     val selectedTab: StateFlow<MainNavTab> = _selectedTab.asStateFlow()
 
-    private val _librarySubScreen = MutableStateFlow(LibrarySubScreen.HUB)
-    val librarySubScreen: StateFlow<LibrarySubScreen> = _librarySubScreen.asStateFlow()
+    private val _activeOverlay = MutableStateFlow(ActiveOverlay.NONE)
+    val activeOverlay: StateFlow<ActiveOverlay> = _activeOverlay.asStateFlow()
 
     // Browser multi-tab state
     private val initialTabId = UUID.randomUUID().toString()
@@ -116,6 +201,40 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
 
     private val _manualScanRequest = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val manualScanRequest: SharedFlow<String> = _manualScanRequest.asSharedFlow()
+
+    // Free Video Discovery state
+    private val _selectedCategory = MutableStateFlow(DiscoveryCategory.TRENDING)
+    val selectedCategory: StateFlow<DiscoveryCategory> = _selectedCategory.asStateFlow()
+
+    private val _discoveryQuery = MutableStateFlow("")
+    val discoveryQuery: StateFlow<String> = _discoveryQuery.asStateFlow()
+
+    private val _discoveryVideos = MutableStateFlow<List<DiscoveredVideo>>(emptyList())
+    val discoveryVideos: StateFlow<List<DiscoveredVideo>> = _discoveryVideos.asStateFlow()
+
+    private val _discoveryLoading = MutableStateFlow(false)
+    val discoveryLoading: StateFlow<Boolean> = _discoveryLoading.asStateFlow()
+
+    private val _discoveryError = MutableStateFlow<String?>(null)
+    val discoveryError: StateFlow<String?> = _discoveryError.asStateFlow()
+
+    private val _discoveryPage = MutableStateFlow(1)
+    val discoveryPage: StateFlow<Int> = _discoveryPage.asStateFlow()
+
+    private val _discoveryHasMore = MutableStateFlow(false)
+    val discoveryHasMore: StateFlow<Boolean> = _discoveryHasMore.asStateFlow()
+
+    private val _discoveryActiveSources = MutableStateFlow<List<String>>(emptyList())
+    val discoveryActiveSources: StateFlow<List<String>> = _discoveryActiveSources.asStateFlow()
+
+    // Private Store Lock State
+    private val _isVaultUnlocked = MutableStateFlow(false)
+    val isVaultUnlocked: StateFlow<Boolean> = _isVaultUnlocked.asStateFlow()
+    private var lastVaultActivityMs: Long = 0L
+
+    // Storage info
+    private val _storageStats = MutableStateFlow(StorageStats())
+    val storageStats: StateFlow<StorageStats> = _storageStats.asStateFlow()
 
     // Detection & format bottom sheets
     private val _isAnalyzing = MutableStateFlow(false)
@@ -141,18 +260,187 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
 
     private val seenCandidateKeys = mutableMapOf<String, MutableSet<String>>()
 
+    init {
+        loadDiscovery(DiscoveryCategory.TRENDING, "", page = 1, append = false)
+        refreshStorageStats()
+    }
+
+    // Navigation
     fun selectTab(tab: MainNavTab) {
+        _activeOverlay.value = ActiveOverlay.NONE
         _selectedTab.value = tab
-        if (tab != MainNavTab.LIBRARY) {
-            _librarySubScreen.value = LibrarySubScreen.HUB
+        if (tab == MainNavTab.SETTINGS) {
+            refreshStorageStats()
         }
     }
 
-    fun openLibrarySubScreen(screen: LibrarySubScreen) {
-        _selectedTab.value = MainNavTab.LIBRARY
-        _librarySubScreen.value = screen
+    fun openOverlay(overlay: ActiveOverlay) {
+        if (overlay == ActiveOverlay.PRIVATE_STORE) {
+            checkInactivityTimeout()
+        }
+        _activeOverlay.value = overlay
     }
 
+    fun closeOverlay() {
+        if (_activeOverlay.value == ActiveOverlay.PRIVATE_STORE) {
+            vaultCrypto.wipeTempViewCache()
+        }
+        _activeOverlay.value = ActiveOverlay.NONE
+    }
+
+    // Free Video Discovery
+    fun selectDiscoveryCategory(category: DiscoveryCategory) {
+        _selectedCategory.value = category
+        _discoveryQuery.value = ""
+        loadDiscovery(category, "", page = 1, append = false)
+    }
+
+    fun searchDiscovery(query: String) {
+        _discoveryQuery.value = query.trim()
+        loadDiscovery(_selectedCategory.value, query.trim(), page = 1, append = false)
+    }
+
+    fun loadMoreDiscovery() {
+        if (_discoveryLoading.value || !_discoveryHasMore.value) return
+        loadDiscovery(_selectedCategory.value, _discoveryQuery.value, page = _discoveryPage.value + 1, append = true)
+    }
+
+    fun refreshDiscovery() {
+        loadDiscovery(_selectedCategory.value, _discoveryQuery.value, page = 1, append = false, forceRefresh = true)
+    }
+
+    private fun loadDiscovery(
+        category: DiscoveryCategory,
+        query: String,
+        page: Int,
+        append: Boolean,
+        forceRefresh: Boolean = false,
+    ) {
+        viewModelScope.launch {
+            _discoveryLoading.value = true
+            _discoveryError.value = null
+            val keys = getDecryptedDiscoveryKeys()
+            val result = discoveryService.searchVideos(
+                query = query,
+                category = category,
+                page = page,
+                pexelsKey = keys.pexels,
+                pixabayKey = keys.pixabay,
+                youtubeKey = keys.youtube,
+                forceRefresh = forceRefresh,
+            )
+            _discoveryPage.value = result.page
+            _discoveryHasMore.value = result.hasMore
+            _discoveryActiveSources.value = result.activeSources
+            _discoveryError.value = result.error
+            _discoveryVideos.value = if (append) {
+                (_discoveryVideos.value + result.videos).distinctBy { it.id }
+            } else {
+                result.videos
+            }
+            _discoveryLoading.value = false
+        }
+    }
+
+    fun openDiscoveredVideo(video: DiscoveredVideo) {
+        viewModelScope.launch {
+            repository.recordRecentlyWatched(
+                RecentlyWatchedEntity(
+                    videoId = video.id,
+                    title = video.title,
+                    sourceName = video.source.label,
+                    thumbnailUrl = video.thumbnailUrl,
+                    watchUrl = video.watchUrl,
+                    directMediaUrl = video.directMediaUrl,
+                    durationLabel = UrlAndFormatUtils.formatDuration(video.durationSeconds.takeIf { it > 0 }).orEmpty(),
+                    licenseInfo = video.licenseInfo,
+                )
+            )
+        }
+        val target = video.watchUrl.ifBlank { video.directMediaUrl }
+        if (UrlAndFormatUtils.isSafeWebUrl(target)) {
+            openUrlInNewTab(target)
+        }
+    }
+
+    fun openRecentlyWatched(item: RecentlyWatchedEntity) {
+        val target = item.watchUrl.ifBlank { item.directMediaUrl }
+        if (UrlAndFormatUtils.isSafeWebUrl(target)) {
+            openUrlInNewTab(target)
+        }
+    }
+
+    fun downloadDiscoveredVideo(video: DiscoveredVideo) {
+        if (!video.isDirectlyDownloadable) {
+            emitMessage("This source uses its official player. Opening in Browser.")
+            openDiscoveredVideo(video)
+            return
+        }
+        viewModelScope.launch {
+            var directUrl = video.directMediaUrl
+            if (directUrl.isBlank() && video.id.startsWith("ia_")) {
+                emitMessage("Resolving Archive.org MP4 stream…")
+                val identifier = video.id.removePrefix("ia_")
+                directUrl = discoveryService.resolveInternetArchiveMp4(identifier).orEmpty()
+            }
+            if (directUrl.isBlank()) {
+                emitMessage("No direct MP4 found. Opening page in Browser to detect formats.")
+                openDiscoveredVideo(video)
+                return@launch
+            }
+            val ext = UrlAndFormatUtils.extractExtension(directUrl).ifBlank { "mp4" }
+            val resLabel = NetworkConnectivityHelper.formatResolutionLabel(video.width, video.height, ext)
+            val format = MediaFormatOption(
+                id = "disc_${video.id}",
+                url = directUrl,
+                container = ext.uppercase(),
+                resolutionLabel = resLabel,
+                mimeType = UrlAndFormatUtils.mimeTypeForExtension(ext),
+                supportsResume = true,
+                note = "${video.source.label} • ${video.licenseInfo}",
+            )
+            val media = DetectedMedia(
+                id = video.id,
+                title = video.title,
+                sourcePageUrl = video.watchUrl.ifBlank { directUrl },
+                primaryUrl = directUrl,
+                thumbnailUrl = video.thumbnailUrl,
+                kind = MediaKind.VIDEO,
+                source = DetectionSource.MANUAL_SCAN,
+                durationSeconds = video.durationSeconds.takeIf { it > 0 },
+                formats = listOf(format),
+                note = video.licenseInfo,
+            )
+            openFormatSelection(media)
+        }
+    }
+
+    // Encrypted Discovery API Keys
+    fun getDecryptedDiscoveryKeys(): DecryptedDiscoveryKeys {
+        val s = settings.value
+        return DecryptedDiscoveryKeys(
+            pexels = vaultCrypto.decryptShortSecret(s.pexelsApiKeyEnc),
+            pixabay = vaultCrypto.decryptShortSecret(s.pixabayApiKeyEnc),
+            youtube = vaultCrypto.decryptShortSecret(s.youtubeApiKeyEnc),
+        )
+    }
+
+    fun saveDiscoveryApiKeys(pexels: String, pixabay: String, youtube: String) {
+        viewModelScope.launch {
+            val current = repository.getSettings()
+            repository.saveSettings(
+                current.copy(
+                    pexelsApiKeyEnc = vaultCrypto.encryptShortSecret(pexels.trim()),
+                    pixabayApiKeyEnc = vaultCrypto.encryptShortSecret(pixabay.trim()),
+                    youtubeApiKeyEnc = vaultCrypto.encryptShortSecret(youtube.trim()),
+                )
+            )
+            emitMessage("Discovery API keys saved securely.")
+            refreshDiscovery()
+        }
+    }
+
+    // Browser
     fun currentTab(): BrowserTab {
         val id = _activeTabId.value
         return _tabs.value.firstOrNull { it.id == id } ?: _tabs.value.first()
@@ -166,8 +454,11 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
         }
         val tabId = _activeTabId.value
         resetTabMedia(tabId)
-        updateTab(tabId) { it.copy(url = target, errorDescription = null) }
+        updateTab(tabId) {
+            it.copy(url = target, errorDescription = null, errorTitle = null, errorIsOffline = false, errorHttpCode = 0)
+        }
         if (openInBrowser) {
+            _activeOverlay.value = ActiveOverlay.NONE
             _selectedTab.value = MainNavTab.BROWSER
         }
         _navigationCommand.tryEmit(tabId to target)
@@ -183,6 +474,7 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
         )
         _tabs.update { it + newTab }
         _activeTabId.value = newTab.id
+        _activeOverlay.value = ActiveOverlay.NONE
         _selectedTab.value = MainNavTab.BROWSER
         _navigationCommand.tryEmit(newTab.id to safeUrl)
     }
@@ -218,7 +510,15 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
     fun onTabPageStarted(tabId: String, url: String) {
         resetTabMedia(tabId)
         updateTab(tabId) {
-            it.copy(url = url, isLoading = true, progress = 10, errorDescription = null)
+            it.copy(
+                url = url,
+                isLoading = true,
+                progress = 10,
+                errorDescription = null,
+                errorTitle = null,
+                errorIsOffline = false,
+                errorHttpCode = 0,
+            )
         }
     }
 
@@ -245,8 +545,16 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun onTabError(tabId: String, description: String) {
-        updateTab(tabId) { it.copy(isLoading = false, errorDescription = description) }
+    fun onTabError(tabId: String, title: String, description: String, isOffline: Boolean, httpCode: Int) {
+        updateTab(tabId) {
+            it.copy(
+                isLoading = false,
+                errorTitle = title,
+                errorDescription = description,
+                errorIsOffline = isOffline,
+                errorHttpCode = httpCode,
+            )
+        }
     }
 
     fun toggleDesktopMode(tabId: String) {
@@ -260,9 +568,6 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
         updateTab(tabId) { it.copy(detectedMedia = emptyList()) }
     }
 
-    /**
-     * Called automatically when WebViewClient intercepts a candidate media request.
-     */
     fun onAutoNetworkMediaDetected(tabId: String, mediaUrl: String) {
         if (!settings.value.autoDetectMedia) return
         if (!UrlAndFormatUtils.isCandidateMediaUrl(mediaUrl)) return
@@ -282,9 +587,6 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    /**
-     * Called from the validated JavaScript DOM observer when HTML5 video/audio is found.
-     */
     fun onDomMediaPayload(tabId: String, rawJson: String, source: DetectionSource = DetectionSource.AUTO_DOM) {
         if (source == DetectionSource.AUTO_DOM && !settings.value.autoDetectMedia) return
         if (rawJson.length > 32_768) return
@@ -320,9 +622,6 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    /**
-     * Triggered when the user taps the Manual Detect button in the browser toolbar.
-     */
     fun triggerManualBrowserScan() {
         val tab = currentTab()
         _detectionSheetVisible.value = true
@@ -334,9 +633,11 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
         val tab = _tabs.value.firstOrNull { it.id == tabId } ?: return
         viewModelScope.launch {
             val domItems = mutableListOf<DetectedMedia>()
+            var hasBlobStream = false
             runCatching {
                 val cleaned = rawJson.trim()
                 val root = JSONObject(cleaned)
+                hasBlobStream = root.optBoolean("hasBlobStream", false)
                 val items = root.optJSONArray("items")
                 if (items != null) {
                     for (i in 0 until items.length()) {
@@ -361,12 +662,12 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             }
 
-            // Combine with already auto-detected network items & run native extractor
             val existing = _tabs.value.firstOrNull { it.id == tabId }?.detectedMedia.orEmpty()
             val result = extractor.analyzeUrl(
                 targetUrl = tab.url,
                 backendUrl = settings.value.extractorBackendUrl,
                 domCandidates = (existing + domItems),
+                hasBlobStream = hasBlobStream,
             )
             result.candidates.forEach { appendDetectedMedia(tabId, it) }
             _lastExtractionResult.value = result
@@ -375,9 +676,6 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    /**
-     * Direct URL analysis triggered from Home screen "Detect Link" or shared Intent text.
-     */
     fun analyzeDirectUrl(rawInput: String) {
         val extractedUrl = UrlAndFormatUtils.extractFirstUrlFromText(rawInput) ?: rawInput.trim()
         val normalized = if (extractedUrl.startsWith("http://", true) || extractedUrl.startsWith("https://", true)) {
@@ -459,6 +757,117 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
         emitMessage("Download history cleared")
     }
 
+    // Gallery operations
+    fun setGallerySortMode(mode: GallerySortMode) = updateSettings { it.copy(gallerySortMode = mode.name) }
+
+    fun toggleGalleryFavorite(mediaUri: String, favorite: Boolean) {
+        viewModelScope.launch { repository.setFavorite(mediaUri, favorite) }
+    }
+
+    fun createGalleryAlbum(name: String) {
+        viewModelScope.launch {
+            if (name.isNotBlank()) {
+                repository.createAlbum(name)
+                emitMessage("Album created: ${name.trim()}")
+            }
+        }
+    }
+
+    fun renameGalleryAlbum(albumId: Long, name: String) {
+        viewModelScope.launch {
+            if (name.isNotBlank()) repository.renameAlbum(albumId, name)
+        }
+    }
+
+    fun deleteGalleryAlbum(albumId: Long) {
+        viewModelScope.launch { repository.deleteAlbum(albumId) }
+    }
+
+    fun addItemsToGalleryAlbum(albumId: Long, uris: List<String>) {
+        viewModelScope.launch {
+            uris.forEach { repository.addItemToAlbum(albumId, it) }
+            emitMessage("Added ${uris.size} item(s) to album")
+        }
+    }
+
+    // Private Store Vault operations
+    fun unlockVault() {
+        _isVaultUnlocked.value = true
+        lastVaultActivityMs = System.currentTimeMillis()
+    }
+
+    fun recordVaultActivity() {
+        if (_isVaultUnlocked.value) {
+            lastVaultActivityMs = System.currentTimeMillis()
+        }
+    }
+
+    fun lockVault() {
+        _isVaultUnlocked.value = false
+        lastVaultActivityMs = 0L
+        vaultCrypto.wipeTempViewCache()
+    }
+
+    fun onAppBackgrounded() {
+        if (_isVaultUnlocked.value) {
+            lockVault()
+        } else {
+            vaultCrypto.wipeTempViewCache()
+        }
+    }
+
+    fun checkInactivityTimeout() {
+        if (!_isVaultUnlocked.value) return
+        val timeoutSec = settings.value.autoLockTimeoutSec
+        if (timeoutSec <= 0) return
+        val elapsedSec = (System.currentTimeMillis() - lastVaultActivityMs) / 1000L
+        if (elapsedSec >= timeoutSec) {
+            lockVault()
+        }
+    }
+
+    fun onVaultItemImported(item: VaultItemEntity) {
+        viewModelScope.launch {
+            repository.insertVaultItem(item)
+            refreshStorageStats()
+        }
+    }
+
+    fun renameVaultItem(id: Long, newName: String) {
+        viewModelScope.launch {
+            if (newName.isNotBlank()) repository.renameVaultItem(id, newName)
+        }
+    }
+
+    fun deleteVaultItem(item: VaultItemEntity) {
+        viewModelScope.launch {
+            vaultCrypto.deleteEncryptedFile(item)
+            repository.deleteVaultItem(item.id)
+            emitMessage("Deleted from Private Store")
+            refreshStorageStats()
+        }
+    }
+
+    // SAF File Manager folders
+    fun addSavedFolder(treeUri: String, displayName: String) {
+        viewModelScope.launch { repository.addSavedFolder(treeUri, displayName) }
+    }
+
+    fun removeSavedFolder(treeUri: String) {
+        viewModelScope.launch { repository.removeSavedFolder(treeUri) }
+    }
+
+    fun setDefaultDownloadFolder(treeUri: String) {
+        updateSettings {
+            it.copy(
+                defaultTreeUri = treeUri,
+                defaultDownloadLocation = DownloadLocation.SAF_TREE.name,
+            )
+        }
+        emitMessage("Default download folder updated")
+    }
+
+    // Bookmarks & History
     fun toggleBookmarkForCurrentTab() {
         val tab = currentTab()
         if (!UrlAndFormatUtils.isSafeWebUrl(tab.url)) return
@@ -489,9 +898,38 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
     fun clearWebCache(context: Context) {
         runCatching {
             WebStorage.getInstance().deleteAllData()
-            context.cacheDir?.deleteRecursively()
+            vaultCrypto.wipeTempViewCache()
+            context.cacheDir?.listFiles()?.forEach { it.deleteRecursively() }
         }
-        emitMessage("Browser cache cleared")
+        refreshStorageStats()
+        emitMessage("Browser & temporary cache cleared")
+    }
+
+    fun refreshStorageStats() {
+        viewModelScope.launch {
+            val stats = withContext(Dispatchers.IO) {
+                val statFs = runCatching { StatFs(Environment.getDataDirectory().path) }.getOrNull()
+                val free = statFs?.availableBytes ?: 0L
+                val total = statFs?.totalBytes ?: 0L
+                val downloadsDir = app.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                val downloadsBytes = dirSize(downloadsDir)
+                val vaultBytes = vaultCrypto.getEncryptedVaultDiskSize()
+                val cacheBytes = dirSize(app.cacheDir)
+                StorageStats(
+                    freeDeviceBytes = free,
+                    totalDeviceBytes = total,
+                    downloadsBytes = downloadsBytes,
+                    vaultEncryptedBytes = vaultBytes,
+                    cacheBytes = cacheBytes,
+                )
+            }
+            _storageStats.value = stats
+        }
+    }
+
+    private fun dirSize(dir: File?): Long {
+        if (dir == null || !dir.exists()) return 0L
+        return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
     }
 
     fun updateSettings(transform: (AppSettingsEntity) -> AppSettingsEntity) {

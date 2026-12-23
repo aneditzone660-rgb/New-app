@@ -11,21 +11,19 @@ package com.example.media
  */
 object WebMediaDetectorScripts {
 
-    /**
-     * One-shot manual inspection script invoked when the user taps "Detect" in the browser.
-     * Also returns a compact JSON payload when executed via WebView.evaluateJavascript().
-     */
     val MANUAL_SCAN_JS: String = """
         (function() {
           try {
             var results = [];
             var seen = {};
+            var hasBlobStream = false;
             var pageTitle = document.title || '';
             var ogImgMeta = document.querySelector('meta[property="og:image"], meta[name="twitter:image"]');
             var pageThumb = ogImgMeta ? (ogImgMeta.content || '') : '';
 
             function pushCandidate(url, kind, title, thumb, width, height, duration) {
               if (!url || typeof url !== 'string') return;
+              if (url.indexOf('blob:') === 0) { hasBlobStream = true; return; }
               if (url.indexOf('http://') !== 0 && url.indexOf('https://') !== 0) {
                 try { url = new URL(url, window.location.href).href; } catch(e) { return; }
               }
@@ -87,17 +85,18 @@ object WebMediaDetectorScripts {
               }
             }
 
-            return JSON.stringify({ pageUrl: window.location.href, title: pageTitle, items: results.slice(0, 30) });
+            return JSON.stringify({
+              pageUrl: window.location.href,
+              title: pageTitle,
+              hasBlobStream: hasBlobStream,
+              items: results.slice(0, 30)
+            });
           } catch (err) {
-            return JSON.stringify({ pageUrl: '', title: '', items: [] });
+            return JSON.stringify({ pageUrl: '', title: '', hasBlobStream: false, items: [] });
           }
         })();
     """.trimIndent()
 
-    /**
-     * Lightweight DOM observer that notifies the validated native bridge whenever
-     * dynamically loaded <video> or <audio> elements appear or change src.
-     */
     val AUTO_OBSERVER_JS: String = """
         (function() {
           if (window.__kazisMediaObserverInstalled) return;
@@ -106,6 +105,7 @@ object WebMediaDetectorScripts {
 
           function reportMedia(url, kind, poster, width, height, duration) {
             if (!window.KazisMediaBridge || !url) return;
+            if (url.indexOf('blob:') === 0) return;
             if (url.indexOf('http://') !== 0 && url.indexOf('https://') !== 0) {
               try { url = new URL(url, window.location.href).href; } catch(e) { return; }
             }

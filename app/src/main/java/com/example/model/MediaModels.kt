@@ -69,6 +69,9 @@ data class BrowserTab(
     val canGoForward: Boolean = false,
     val isDesktopMode: Boolean = false,
     val errorDescription: String? = null,
+    val errorTitle: String? = null,
+    val errorIsOffline: Boolean = false,
+    val errorHttpCode: Int = 0,
     val detectedMedia: List<DetectedMedia> = emptyList(),
     val lastScannedAt: Long = 0L,
 )
