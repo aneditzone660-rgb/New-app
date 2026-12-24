@@ -256,4 +256,98 @@ class AdultModeRegistrationAndDirectoryTest {
         store.deleteIsolatedDownload(dlFile.name)
         assertTrue(store.getIsolatedDownloads().isEmpty())
     }
+
+    @Test
+    fun updateProfile_requiresAuth_andPersistsAcrossRestart() {
+        val manager1 = AdultModeSecurityManager(context, verifiedProvider()) { fakeNowMs }
+        manager1.registerProfileAndPin(
+            AdultRegistrationDraft("Initial Owner", "1991-04-12", "Initial Father", "847291", "847291")
+        ).getOrThrow()
+
+        // Active session allows updating profile
+        val updated = manager1.updateProfile("Updated Owner", "Updated Father").getOrThrow()
+        assertEquals("Updated Owner", updated.fullName)
+        assertEquals("Updated Father", updated.fatherName)
+
+        // Locking blocks profile edits and hides profile summary
+        manager1.lockSession()
+        assertTrue(manager1.updateProfile("Unauthorized Edit", "").isFailure)
+        assertNull(manager1.getAuthenticatedProfileSummary())
+
+        // Simulate app restart with a brand-new manager instance
+        val manager2 = AdultModeSecurityManager(context, verifiedProvider()) { fakeNowMs }
+        assertTrue(manager2.isConfigured())
+        assertFalse(manager2.isSessionValid())
+        assertNull(manager2.getAuthenticatedProfileSummary())
+
+        // Wrong PIN rejected; correct PIN unlocks and restores updated profile
+        assertTrue(manager2.authenticate("000001") is AdultAuthResult.InvalidCredential)
+        assertTrue(manager2.authenticate("847291") is AdultAuthResult.Success)
+        val restored = manager2.getAuthenticatedProfileSummary()
+        assertNotNull(restored)
+        assertEquals("Updated Owner", restored?.fullName)
+        assertEquals("Updated Father", restored?.fatherName)
+    }
+
+    @Test
+    fun pendingRegistration_persistsAcrossRestart_andStaysFailClosed() {
+        val manager1 = AdultModeSecurityManager(context, FailClosedAgeAssuranceProvider) { fakeNowMs }
+        val reg = manager1.registerProfileAndPin(
+            AdultRegistrationDraft("Pending Owner", "1994-09-01", "Parent", "729418", "729418")
+        ).getOrThrow()
+        assertTrue(reg is AdultRegistrationOutcome.PendingExternalAssurance)
+
+        val manager2 = AdultModeSecurityManager(context, FailClosedAgeAssuranceProvider) { fakeNowMs }
+        assertTrue(manager2.isRegisteredPendingAssurance())
+        assertFalse(manager2.isEnabled())
+        assertFalse(manager2.isConfigured())
+        assertNull(manager2.getAuthenticatedProfileSummary())
+    }
+
+    @Test
+    fun updateDirectorySite_validatesUrls_andPersistsAcrossRestart() {
+        val manager1 = AdultModeSecurityManager(context, verifiedProvider()) { fakeNowMs }
+        manager1.registerProfileAndPin(
+            AdultRegistrationDraft("Owner", "1990-06-15", "", "948271", "948271")
+        ).getOrThrow()
+        val store1 = AdultIsolatedStore(manager1)
+
+        val first = store1.addDirectorySite("Alpha Portal", "https://alpha.example.org", "General").getOrThrow()
+        store1.addDirectorySite("Beta Health", "https://beta.example.org", "Wellness").getOrThrow()
+
+        // Invalid updates rejected without corrupting existing entry
+        assertTrue(store1.updateDirectorySite(first.id, "Bad", "http://alpha.example.org", "General").isFailure)
+        assertTrue(store1.updateDirectorySite(first.id, "Local", "https://127.0.0.1/test", "General").isFailure)
+        assertTrue(store1.updateDirectorySite(first.id, "Blocked", "https://phishing.example.org", "General").isFailure)
+        assertTrue(store1.updateDirectorySite("missing-id", "Ghost", "https://ghost.example.org", "General").isFailure)
+
+        // Valid edit updates title, URL, and category
+        val edited = store1.updateDirectorySite(first.id, "Alpha Docs", "https://docs.alpha.example.org", "Education").getOrThrow()
+        assertEquals(first.id, edited.id)
+        assertEquals("Alpha Docs", edited.title)
+        assertEquals("https://docs.alpha.example.org", edited.url)
+        assertEquals("Education", edited.category)
+
+        // Directory search filter matches edited entry accurately
+        val matches = store1.getDirectorySites().filter {
+            it.title.contains("docs", ignoreCase = true) || it.url.contains("docs", ignoreCase = true)
+        }
+        assertEquals(1, matches.size)
+        assertEquals(first.id, matches.first().id)
+
+        // Simulate app restart with brand-new manager & store
+        val manager2 = AdultModeSecurityManager(context, verifiedProvider()) { fakeNowMs }
+        val store2 = AdultIsolatedStore(manager2)
+        assertTrue(store2.getDirectorySites().isEmpty())
+        assertTrue(store2.updateDirectorySite(first.id, "Locked", "https://locked.example.org", "General").isFailure)
+
+        assertTrue(manager2.authenticate("948271") is AdultAuthResult.Success)
+        val persisted = store2.getDirectorySites()
+        assertEquals(2, persisted.size)
+        val restoredEdited = persisted.find { it.id == first.id }
+        assertNotNull(restoredEdited)
+        assertEquals("Alpha Docs", restoredEdited?.title)
+        assertEquals("https://docs.alpha.example.org", restoredEdited?.url)
+        assertEquals("Education", restoredEdited?.category)
+    }
 }

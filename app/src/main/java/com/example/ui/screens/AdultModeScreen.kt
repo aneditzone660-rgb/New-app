@@ -52,6 +52,7 @@ import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.InsertDriveFile
@@ -774,12 +775,14 @@ private fun AdultModeConsoleView(
     var searchQuery by remember { mutableStateOf("") }
 
     var showAddDialog by remember { mutableStateOf(false) }
+    var editSiteTarget by remember { mutableStateOf<AdultDirectorySite?>(null) }
+    var showEditProfileDialog by remember { mutableStateOf(false) }
     var showDisableDialog by remember { mutableStateOf(false) }
     var showChangePinDialog by remember { mutableStateOf(false) }
     var bioEnabled by remember { mutableStateOf(security.isBiometricSecondFactorEnabled()) }
     var timeoutSec by remember { mutableIntStateOf(security.getSessionTimeoutSec()) }
 
-    val profile = remember { security.getAuthenticatedProfileSummary() }
+    var profile by remember { mutableStateOf(security.getAuthenticatedProfileSummary()) }
     val events = remember(tab) { security.getSecurityEvents().asReversed() }
     val filteredDirectory = remember(directory, selectedCategory, searchQuery) {
         val q = searchQuery.trim().lowercase(Locale.ROOT)
@@ -909,54 +912,76 @@ private fun AdultModeConsoleView(
                                 .clip(RoundedCornerShape(14.dp))
                                 .clickable { onOpenSite(site.url) },
                         ) {
-                            Row(
-                                modifier = Modifier.padding(12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                // Original monogram badge (never embeds unauthorized third-party logos)
-                                Box(
-                                    modifier = Modifier
-                                        .size(42.dp)
-                                        .clip(CircleShape)
-                                        .background(Color(0xFF3E1C41)),
-                                    contentAlignment = Alignment.Center,
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
-                                    Text(
-                                        text = AdultIsolatedStore.extractMonogram(site.title, site.url),
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = FontWeight.Bold,
-                                        color = RoseError,
-                                    )
-                                }
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(site.title, style = MaterialTheme.typography.titleSmall, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text(site.url, style = MaterialTheme.typography.bodySmall, color = Color(0xFFB3A7C7), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    // Original monogram badge (never embeds unauthorized third-party logos)
+                                    Box(
+                                        modifier = Modifier
+                                            .size(42.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(0xFF3E1C41)),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = AdultIsolatedStore.extractMonogram(site.title, site.url),
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.Bold,
+                                            color = RoseError,
+                                        )
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(site.title, style = MaterialTheme.typography.titleSmall, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(site.url, style = MaterialTheme.typography.bodySmall, color = Color(0xFFB3A7C7), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
                                     KazisBadgePill(
                                         text = site.category,
                                         containerColor = Color(0xFF281C3A),
                                         contentColor = Color(0xFFD6B9F2),
                                     )
                                 }
-                                IconButton(
-                                    onClick = {
-                                        isolatedStore.toggleBookmark(site.title, site.url, site.category)
-                                        bookmarks = isolatedStore.getBookmarks()
-                                    },
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                                    horizontalArrangement = Arrangement.End,
+                                    verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Icon(
-                                        if (isBookmarked) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
-                                        contentDescription = if (isBookmarked) "Remove bookmark" else "Bookmark site",
-                                        tint = if (isBookmarked) MaterialTheme.colorScheme.primary else Color(0xFFB3A7C7),
-                                    )
-                                }
-                                IconButton(
-                                    onClick = {
-                                        isolatedStore.removeDirectorySite(site.id)
-                                        directory = isolatedStore.getDirectorySites()
-                                    },
-                                ) {
-                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remove site", tint = RoseError)
+                                    IconButton(
+                                        onClick = {
+                                            isolatedStore.toggleBookmark(site.title, site.url, site.category)
+                                            bookmarks = isolatedStore.getBookmarks()
+                                        },
+                                        modifier = Modifier.testTag("adult_site_bookmark_${site.id}"),
+                                    ) {
+                                        Icon(
+                                            if (isBookmarked) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
+                                            contentDescription = if (isBookmarked) "Remove bookmark" else "Bookmark site",
+                                            tint = if (isBookmarked) MaterialTheme.colorScheme.primary else Color(0xFFB3A7C7),
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            security.touchSessionActivity()
+                                            editSiteTarget = site
+                                        },
+                                        modifier = Modifier.testTag("adult_site_edit_${site.id}"),
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.Edit,
+                                            contentDescription = "Edit site",
+                                            tint = Color(0xFFD6B9F2),
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            isolatedStore.removeDirectorySite(site.id)
+                                            directory = isolatedStore.getDirectorySites()
+                                        },
+                                        modifier = Modifier.testTag("adult_site_delete_${site.id}"),
+                                    ) {
+                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remove site", tint = RoseError)
+                                    }
                                 }
                             }
                         }
@@ -1122,6 +1147,53 @@ private fun AdultModeConsoleView(
                     Surface(
                         color = Color(0xFF181124),
                         shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, Color(0xFF332645)),
+                        modifier = Modifier.fillMaxWidth().testTag("adult_saved_profile_card"),
+                    ) {
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Icon(Icons.Rounded.Person, contentDescription = null, tint = Color(0xFFD6B9F2))
+                                    Text("Saved Owner Profile", style = MaterialTheme.typography.titleSmall, color = Color.White, fontWeight = FontWeight.Bold)
+                                }
+                                TextButton(
+                                    onClick = {
+                                        security.touchSessionActivity()
+                                        showEditProfileDialog = true
+                                    },
+                                    modifier = Modifier.testTag("adult_edit_profile_button"),
+                                ) {
+                                    Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Edit")
+                                }
+                            }
+                            Text(
+                                text = "Full Name: ${profile?.fullName?.ifBlank { "Not set" } ?: "Not set"}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFFE7DFEE),
+                            )
+                            Text(
+                                text = "Father's Name: ${profile?.fatherName?.ifBlank { "Not set" } ?: "Not set"}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFFB3A7C7),
+                            )
+                            Text(
+                                text = "Encrypted at rest. Raw Date of Birth and plaintext PIN are never persisted.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFF9F95B3),
+                            )
+                        }
+                    }
+                }
+                item {
+                    Surface(
+                        color = Color(0xFF181124),
+                        shape = RoundedCornerShape(16.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1243,6 +1315,97 @@ private fun AdultModeConsoleView(
                 }) { Text("Save") }
             },
             dismissButton = { TextButton(onClick = { showAddDialog = false }) { Text("Cancel") } },
+        )
+    }
+
+    editSiteTarget?.let { target ->
+        var siteTitle by remember(target.id) { mutableStateOf(target.title) }
+        var siteUrl by remember(target.id) { mutableStateOf(target.url) }
+        var siteCategory by remember(target.id) { mutableStateOf(target.category) }
+        var editErr by remember(target.id) { mutableStateOf<String?>(null) }
+        AlertDialog(
+            onDismissRequest = { editSiteTarget = null },
+            title = { Text("Edit Isolated HTTPS Site") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = siteTitle, onValueChange = { siteTitle = it }, label = { Text("Website Name") }, singleLine = true)
+                    OutlinedTextField(value = siteUrl, onValueChange = { siteUrl = it; editErr = null }, label = { Text("HTTPS URL") }, singleLine = true)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        AdultIsolatedStore.CATEGORIES.forEach { cat ->
+                            FilterChip(
+                                selected = siteCategory == cat,
+                                onClick = { siteCategory = cat },
+                                label = { Text(cat) },
+                            )
+                        }
+                    }
+                    editErr?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = RoseError) }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    isolatedStore.updateDirectorySite(target.id, siteTitle, siteUrl, siteCategory)
+                        .onSuccess {
+                            directory = isolatedStore.getDirectorySites()
+                            editSiteTarget = null
+                            onShowMessage("Directory entry updated.")
+                        }
+                        .onFailure { editErr = it.message }
+                }) { Text("Save Changes") }
+            },
+            dismissButton = { TextButton(onClick = { editSiteTarget = null }) { Text("Cancel") } },
+        )
+    }
+
+    if (showEditProfileDialog) {
+        var editFullName by remember { mutableStateOf(profile?.fullName.orEmpty()) }
+        var editFatherName by remember { mutableStateOf(profile?.fatherName.orEmpty()) }
+        var profileErr by remember { mutableStateOf<String?>(null) }
+        AlertDialog(
+            onDismissRequest = { showEditProfileDialog = false },
+            title = { Text("Edit Saved Profile") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = editFullName,
+                        onValueChange = { editFullName = it; profileErr = null },
+                        label = { Text("Full Name (Optional)") },
+                        singleLine = true,
+                        modifier = Modifier.testTag("adult_edit_profile_full_name"),
+                    )
+                    OutlinedTextField(
+                        value = editFatherName,
+                        onValueChange = { editFatherName = it; profileErr = null },
+                        label = { Text("Father's Name (Optional)") },
+                        singleLine = true,
+                        modifier = Modifier.testTag("adult_edit_profile_father_name"),
+                    )
+                    Text(
+                        text = "Profile labels stay encrypted locally and are never treated as proof of age.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFFB3A7C7),
+                    )
+                    profileErr?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = RoseError) }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        security.updateProfile(editFullName, editFatherName)
+                            .onSuccess { updated ->
+                                profile = updated
+                                showEditProfileDialog = false
+                                onShowMessage("Profile updated.")
+                            }
+                            .onFailure { profileErr = it.message }
+                    },
+                    modifier = Modifier.testTag("adult_edit_profile_save_button"),
+                ) { Text("Save") }
+            },
+            dismissButton = { TextButton(onClick = { showEditProfileDialog = false }) { Text("Cancel") } },
         )
     }
 

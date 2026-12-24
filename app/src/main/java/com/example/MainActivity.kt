@@ -248,13 +248,6 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
         showSplash = false
     }
 
-    val selectedCategory by viewModel.selectedCategory.collectAsStateWithLifecycle()
-    val discoveryVideos by viewModel.discoveryVideos.collectAsStateWithLifecycle()
-    val discoveryLoading by viewModel.discoveryLoading.collectAsStateWithLifecycle()
-    val discoveryError by viewModel.discoveryError.collectAsStateWithLifecycle()
-    val discoveryHasMore by viewModel.discoveryHasMore.collectAsStateWithLifecycle()
-    val discoveryActiveSources by viewModel.discoveryActiveSources.collectAsStateWithLifecycle()
-
     val isAnalyzing by viewModel.isAnalyzing.collectAsStateWithLifecycle()
     val detectionSheetVisible by viewModel.detectionSheetVisible.collectAsStateWithLifecycle()
     val lastExtractionResult by viewModel.lastExtractionResult.collectAsStateWithLifecycle()
@@ -462,18 +455,6 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
                                     recentlyWatched = recentlyWatched,
                                     browserHistory = history,
                                     activeCount = activeDownloads.size,
-                                    selectedCategory = selectedCategory,
-                                    discoveryVideos = discoveryVideos,
-                                    discoveryLoading = discoveryLoading,
-                                    discoveryError = discoveryError,
-                                    discoveryHasMore = discoveryHasMore,
-                                    discoveryActiveSources = discoveryActiveSources,
-                                    onSelectCategory = viewModel::selectDiscoveryCategory,
-                                    onSearchVideos = viewModel::searchDiscovery,
-                                    onRefreshDiscovery = viewModel::refreshDiscovery,
-                                    onLoadMoreDiscovery = viewModel::loadMoreDiscovery,
-                                    onWatchDiscovered = viewModel::openDiscoveredVideo,
-                                    onDownloadDiscovered = viewModel::downloadDiscoveredVideo,
                                     onOpenRecentlyWatched = viewModel::openRecentlyWatched,
                                     onOpenUrlInBrowser = { input -> viewModel.navigateFromInput(input, true) },
                                     onDetectDirectLink = { link -> viewModel.analyzeDirectUrl(link) },
@@ -485,6 +466,8 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
                                     onOpenBookmarks = { viewModel.openOverlay(ActiveOverlay.BOOKMARKS) },
                                     onOpenHistory = { viewModel.openOverlay(ActiveOverlay.HISTORY) },
                                     onOpenSettings = { viewModel.selectTab(MainNavTab.SETTINGS) },
+                                    onOpenAbout = { viewModel.openOverlay(ActiveOverlay.ABOUT) },
+                                    onOpenAdultMode = { viewModel.openOverlay(ActiveOverlay.ADULT_MODE) },
                                     onOpenFile = { entity -> openDownloadedFile(context, entity, viewModel) },
                                     onShareFile = { entity -> shareDownloadedFile(context, entity, viewModel) },
                                 )

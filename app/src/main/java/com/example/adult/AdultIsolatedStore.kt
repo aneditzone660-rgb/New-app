@@ -102,6 +102,37 @@ class AdultIsolatedStore(
         return writeDirectory(updated).map { entry }
     }
 
+    fun updateDirectorySite(
+        id: String,
+        title: String,
+        rawUrl: String,
+        category: String = "General",
+    ): Result<AdultDirectorySite> {
+        if (!security.isSessionValid()) return Result.failure(SecurityException("Authentication required."))
+        val normalized = normalizeHttpsUrl(rawUrl)
+            ?: return Result.failure(IllegalArgumentException("Enter a valid public https:// URL. Local, insecure, and unsafe schemes are blocked."))
+        if (isBlockedUnsafeHost(normalized)) {
+            return Result.failure(SecurityException("This website was blocked by safety checks."))
+        }
+        val current = getDirectorySites()
+        val existing = current.find { it.id == id }
+            ?: return Result.failure(IllegalArgumentException("Directory entry not found."))
+        val cleanTitle = title.trim().ifBlank { runCatching { URI(normalized).host.orEmpty() }.getOrDefault(normalized) }.take(80)
+        val cleanCategory = category.trim().ifBlank { "General" }.take(32)
+        val updatedEntry = existing.copy(
+            title = cleanTitle,
+            url = normalized,
+            category = cleanCategory,
+        )
+        val updatedList = current
+            .filterNot { it.id != id && it.url.equals(normalized, ignoreCase = true) }
+            .map { if (it.id == id) updatedEntry else it }
+        return writeDirectory(updatedList).map {
+            security.touchSessionActivity()
+            updatedEntry
+        }
+    }
+
     fun removeDirectorySite(id: String): Result<Unit> {
         if (!security.isSessionValid()) return Result.failure(SecurityException("Authentication required."))
         val updated = getDirectorySites().filterNot { it.id == id }

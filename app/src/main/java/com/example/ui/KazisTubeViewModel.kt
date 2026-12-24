@@ -20,8 +20,6 @@ import com.example.data.db.RecentlyWatchedEntity
 import com.example.data.db.SavedFolderEntity
 import com.example.data.db.SearchEngine
 import com.example.data.db.VaultItemEntity
-import com.example.discovery.DiscoveredVideo
-import com.example.discovery.DiscoveryCategory
 import com.example.gallery.GallerySortMode
 import com.example.model.BrowserTab
 import com.example.model.DetectedMedia
@@ -112,7 +110,6 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
     private val repository = app.repository
     private val extractor = app.extractorEngine
     private val downloadManager = app.downloadManager
-    private val discoveryService = app.discoveryService
     val vaultCrypto = app.vaultCrypto
     val adultSecurity = app.adultSecurity
     val adultStore = app.adultStore
@@ -227,31 +224,6 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
     private val _manualScanRequest = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val manualScanRequest: SharedFlow<String> = _manualScanRequest.asSharedFlow()
 
-    // Free Video Discovery state
-    private val _selectedCategory = MutableStateFlow(DiscoveryCategory.TRENDING)
-    val selectedCategory: StateFlow<DiscoveryCategory> = _selectedCategory.asStateFlow()
-
-    private val _discoveryQuery = MutableStateFlow("")
-    val discoveryQuery: StateFlow<String> = _discoveryQuery.asStateFlow()
-
-    private val _discoveryVideos = MutableStateFlow<List<DiscoveredVideo>>(emptyList())
-    val discoveryVideos: StateFlow<List<DiscoveredVideo>> = _discoveryVideos.asStateFlow()
-
-    private val _discoveryLoading = MutableStateFlow(false)
-    val discoveryLoading: StateFlow<Boolean> = _discoveryLoading.asStateFlow()
-
-    private val _discoveryError = MutableStateFlow<String?>(null)
-    val discoveryError: StateFlow<String?> = _discoveryError.asStateFlow()
-
-    private val _discoveryPage = MutableStateFlow(1)
-    val discoveryPage: StateFlow<Int> = _discoveryPage.asStateFlow()
-
-    private val _discoveryHasMore = MutableStateFlow(false)
-    val discoveryHasMore: StateFlow<Boolean> = _discoveryHasMore.asStateFlow()
-
-    private val _discoveryActiveSources = MutableStateFlow<List<String>>(emptyList())
-    val discoveryActiveSources: StateFlow<List<String>> = _discoveryActiveSources.asStateFlow()
-
     // Private Store Lock State
     private val _isVaultUnlocked = MutableStateFlow(false)
     val isVaultUnlocked: StateFlow<Boolean> = _isVaultUnlocked.asStateFlow()
@@ -301,7 +273,6 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
     private val seenCandidateKeys = mutableMapOf<String, MutableSet<String>>()
 
     init {
-        loadDiscovery(DiscoveryCategory.TRENDING, "", page = 1, append = false)
         refreshStorageStats()
         viewModelScope.launch {
             var lastSeenCompletedId = 0L
@@ -359,129 +330,6 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
         _activeOverlay.value = ActiveOverlay.NONE
     }
 
-    // Free Video Discovery
-    fun selectDiscoveryCategory(category: DiscoveryCategory) {
-        _selectedCategory.value = category
-        _discoveryQuery.value = ""
-        loadDiscovery(category, "", page = 1, append = false)
-    }
-
-    fun searchDiscovery(query: String) {
-        _discoveryQuery.value = query.trim()
-        loadDiscovery(_selectedCategory.value, query.trim(), page = 1, append = false)
-    }
-
-    fun loadMoreDiscovery() {
-        if (_discoveryLoading.value || !_discoveryHasMore.value) return
-        loadDiscovery(_selectedCategory.value, _discoveryQuery.value, page = _discoveryPage.value + 1, append = true)
-    }
-
-    fun refreshDiscovery() {
-        loadDiscovery(_selectedCategory.value, _discoveryQuery.value, page = 1, append = false, forceRefresh = true)
-    }
-
-    private fun loadDiscovery(
-        category: DiscoveryCategory,
-        query: String,
-        page: Int,
-        append: Boolean,
-        forceRefresh: Boolean = false,
-    ) {
-        viewModelScope.launch {
-            _discoveryLoading.value = true
-            _discoveryError.value = null
-            val keys = getDecryptedDiscoveryKeys()
-            val result = discoveryService.searchVideos(
-                query = query,
-                category = category,
-                page = page,
-                pexelsKey = keys.pexels,
-                pixabayKey = keys.pixabay,
-                youtubeKey = keys.youtube,
-                forceRefresh = forceRefresh,
-            )
-            _discoveryPage.value = result.page
-            _discoveryHasMore.value = result.hasMore
-            _discoveryActiveSources.value = result.activeSources
-            _discoveryError.value = result.error
-            _discoveryVideos.value = if (append) {
-                (_discoveryVideos.value + result.videos).distinctBy { it.id }
-            } else {
-                result.videos
-            }
-            _discoveryLoading.value = false
-        }
-    }
-
-    fun openDiscoveredVideo(video: DiscoveredVideo) {
-        viewModelScope.launch {
-            repository.recordRecentlyWatched(
-                RecentlyWatchedEntity(
-                    videoId = video.id,
-                    title = video.title,
-                    sourceName = video.source.label,
-                    thumbnailUrl = video.thumbnailUrl,
-                    watchUrl = video.watchUrl,
-                    directMediaUrl = video.directMediaUrl,
-                    durationLabel = UrlAndFormatUtils.formatDuration(video.durationSeconds.takeIf { it > 0 }).orEmpty(),
-                    licenseInfo = video.licenseInfo,
-                )
-            )
-        }
-        val directUrl = video.directMediaUrl
-        if (video.isDirectlyDownloadable && (UrlAndFormatUtils.isSafeWebUrl(directUrl) || video.id.startsWith("ia_"))) {
-            viewModelScope.launch {
-                val resolvedUrl = directUrl.ifBlank {
-                    discoveryService.resolveInternetArchiveMp4(video.id.removePrefix("ia_")).orEmpty()
-                }
-                if (UrlAndFormatUtils.isSafeWebUrl(resolvedUrl)) {
-                    val ext = UrlAndFormatUtils.extractExtension(resolvedUrl).ifBlank { "mp4" }
-                    val resLabel = NetworkConnectivityHelper.formatResolutionLabel(video.width, video.height, ext)
-                    val detected = DetectedMedia(
-                        id = video.id,
-                        title = video.title,
-                        sourcePageUrl = video.watchUrl.ifBlank { resolvedUrl },
-                        primaryUrl = resolvedUrl,
-                        thumbnailUrl = video.thumbnailUrl,
-                        kind = MediaKind.VIDEO,
-                        source = DetectionSource.MANUAL_SCAN,
-                        durationSeconds = video.durationSeconds.takeIf { it > 0 },
-                        formats = listOf(
-                            MediaFormatOption(
-                                id = "disc_${video.id}",
-                                url = resolvedUrl,
-                                container = ext.uppercase(),
-                                resolutionLabel = resLabel,
-                                mimeType = UrlAndFormatUtils.mimeTypeForExtension(ext),
-                                supportsResume = true,
-                                note = "${video.source.label} • ${video.licenseInfo}",
-                            )
-                        ),
-                        note = video.licenseInfo,
-                    )
-                    _activePlayerMedia.value = detected
-                    _activePlayerRequest.value = PlayerLaunchRequest(
-                        title = video.title,
-                        uri = resolvedUrl,
-                        refererUrl = video.watchUrl,
-                        mimeType = UrlAndFormatUtils.mimeTypeForExtension(ext),
-                        isLocalFile = false,
-                        downloadOptionAvailable = true,
-                        sourceLabel = video.source.label,
-                    )
-                    return@launch
-                }
-                val fallback = video.watchUrl
-                if (UrlAndFormatUtils.isSafeWebUrl(fallback)) openUrlInNewTab(fallback)
-            }
-            return
-        }
-        val target = video.watchUrl.ifBlank { video.directMediaUrl }
-        if (UrlAndFormatUtils.isSafeWebUrl(target)) {
-            openUrlInNewTab(target)
-        }
-    }
-
     fun openRecentlyWatched(item: RecentlyWatchedEntity) {
         val target = item.watchUrl.ifBlank { item.directMediaUrl }
         if (UrlAndFormatUtils.isSafeWebUrl(target)) {
@@ -489,52 +337,7 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun downloadDiscoveredVideo(video: DiscoveredVideo) {
-        if (!video.isDirectlyDownloadable) {
-            emitMessage("This source uses its official player. Opening in Browser.")
-            openDiscoveredVideo(video)
-            return
-        }
-        viewModelScope.launch {
-            var directUrl = video.directMediaUrl
-            if (directUrl.isBlank() && video.id.startsWith("ia_")) {
-                emitMessage("Resolving Archive.org MP4 stream…")
-                val identifier = video.id.removePrefix("ia_")
-                directUrl = discoveryService.resolveInternetArchiveMp4(identifier).orEmpty()
-            }
-            if (directUrl.isBlank()) {
-                emitMessage("No direct MP4 found. Opening page in Browser to detect formats.")
-                openDiscoveredVideo(video)
-                return@launch
-            }
-            val ext = UrlAndFormatUtils.extractExtension(directUrl).ifBlank { "mp4" }
-            val resLabel = NetworkConnectivityHelper.formatResolutionLabel(video.width, video.height, ext)
-            val format = MediaFormatOption(
-                id = "disc_${video.id}",
-                url = directUrl,
-                container = ext.uppercase(),
-                resolutionLabel = resLabel,
-                mimeType = UrlAndFormatUtils.mimeTypeForExtension(ext),
-                supportsResume = true,
-                note = "${video.source.label} • ${video.licenseInfo}",
-            )
-            val media = DetectedMedia(
-                id = video.id,
-                title = video.title,
-                sourcePageUrl = video.watchUrl.ifBlank { directUrl },
-                primaryUrl = directUrl,
-                thumbnailUrl = video.thumbnailUrl,
-                kind = MediaKind.VIDEO,
-                source = DetectionSource.MANUAL_SCAN,
-                durationSeconds = video.durationSeconds.takeIf { it > 0 },
-                formats = listOf(format),
-                note = video.licenseInfo,
-            )
-            openFormatSelection(media)
-        }
-    }
-
-    // Encrypted Discovery API Keys
+    // Encrypted API Keys (preserved for existing Settings & Room schema compatibility)
     fun getDecryptedDiscoveryKeys(): DecryptedDiscoveryKeys {
         val s = settings.value
         return DecryptedDiscoveryKeys(
@@ -554,8 +357,7 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
                     youtubeApiKeyEnc = vaultCrypto.encryptShortSecret(youtube.trim()),
                 )
             )
-            emitMessage("Discovery API keys saved securely.")
-            refreshDiscovery()
+            emitMessage("API keys saved securely.")
         }
     }
 

@@ -191,9 +191,6 @@ class AdultModeSecurityManager(
     @Volatile
     private var lastActivityMs: Long = 0L
 
-    // Fallback in-memory key flag used strictly for JVM Robolectric unit tests when AndroidKeyStore provider is unavailable
-    private var testOnlySoftwareKey: SecretKey? = null
-
     @Volatile
     var keyInvalidatedError: String? = null
         private set
@@ -241,6 +238,27 @@ class AdultModeSecurityManager(
             fatherName = state.fatherName,
             registeredPendingAssurance = state.registeredPendingAssurance,
         )
+    }
+
+    /**
+     * Updates the owner's saved profile label fields after active authentication.
+     * Raw DOB is never stored; profile fields remain encrypted at rest with AES-256-GCM.
+     */
+    fun updateProfile(fullName: String, fatherName: String): Result<AdultProfileSummary> {
+        if (!isSessionValid()) return Result.failure(SecurityException("Authentication required."))
+        val current = readState() ?: return Result.failure(IllegalStateException("Module not configured."))
+        val cleanName = fullName.trim().take(80)
+        val cleanFather = fatherName.trim().take(80)
+        val updated = current.copy(fullName = cleanName, fatherName = cleanFather)
+        return writeState(updated).map {
+            appendEvent("PROFILE_UPDATED")
+            touchSessionActivity()
+            AdultProfileSummary(
+                fullName = cleanName,
+                fatherName = cleanFather,
+                registeredPendingAssurance = updated.registeredPendingAssurance,
+            )
+        }
     }
 
     fun isBiometricSecondFactorEnabled(): Boolean = readState()?.biometricEnabled == true
@@ -907,6 +925,11 @@ class AdultModeSecurityManager(
     }
 
     companion object {
+        // Fallback in-memory key strictly for JVM/Robolectric tests when AndroidKeyStore HAL is unavailable.
+        // Shared across instances to mirror persistent AndroidKeyStore alias behavior across app restarts.
+        @Volatile
+        private var testOnlySoftwareKey: SecretKey? = null
+
         const val KEYSTORE_ALIAS = "kazistube_adult_mode_key_v1"
         const val MINIMUM_AGE_YEARS = 18
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"

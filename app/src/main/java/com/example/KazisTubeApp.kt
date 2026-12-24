@@ -9,7 +9,6 @@ import coil.memory.MemoryCache
 import com.example.data.db.KazisTubeDatabase
 import com.example.data.db.KazisWorkspaceDatabase
 import com.example.data.repository.KazisRepository
-import com.example.discovery.FreeVideoDiscoveryService
 import com.example.download.KazisDownloadManager
 import com.example.media.MediaExtractorEngine
 import com.example.vault.VaultCryptoManager
@@ -31,9 +30,6 @@ class KazisTubeApp : Application(), ImageLoaderFactory {
     lateinit var downloadManager: KazisDownloadManager
         private set
 
-    lateinit var discoveryService: FreeVideoDiscoveryService
-        private set
-
     lateinit var vaultCrypto: VaultCryptoManager
         private set
 
@@ -49,7 +45,6 @@ class KazisTubeApp : Application(), ImageLoaderFactory {
         workspaceDatabase = KazisWorkspaceDatabase.getInstance(this)
         repository = KazisRepository(database, workspaceDatabase)
         extractorEngine = MediaExtractorEngine()
-        discoveryService = FreeVideoDiscoveryService(extractorEngine.okHttpClient)
         vaultCrypto = VaultCryptoManager(this)
         adultSecurity = com.example.adult.AdultModeSecurityManager(this)
         adultStore = com.example.adult.AdultIsolatedStore(adultSecurity)
