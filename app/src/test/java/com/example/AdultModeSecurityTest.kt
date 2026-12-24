@@ -1,11 +1,11 @@
 package com.example
 
 import android.content.Context
-import com.example.adult.AdultAuthResult
-import com.example.adult.AdultEligibilityResult
-import com.example.adult.AdultIsolatedStore
-import com.example.adult.AdultModeSecurityManager
-import com.example.adult.AgeAssuranceProvider
+import com.kazistube.adultmode.data.AdultAuthResult
+import com.kazistube.adultmode.data.AdultEligibilityResult
+import com.kazistube.adultmode.data.AdultIsolatedStore
+import com.kazistube.adultmode.security.AdultModeSecurityManager
+import com.kazistube.adultmode.security.AgeAssuranceProvider
 import com.example.data.db.KazisTubeDatabase
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking

@@ -84,6 +84,7 @@ googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.W
 // Some unused dependencies are commented out below instead of being removed.
 // This makes it easy to add them back in the future if needed.
 dependencies {
+  implementation(project(":adult-mode"))
   implementation(platform(libs.androidx.compose.bom))
   // Unused Firebase BOM & SDKs commented out to keep KazisTube lightweight and fast
   // implementation(platform(libs.firebase.bom))

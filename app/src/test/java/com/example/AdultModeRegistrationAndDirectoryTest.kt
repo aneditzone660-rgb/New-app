@@ -3,14 +3,14 @@ package com.example
 import android.content.Context
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
-import com.example.adult.AdultAuthResult
-import com.example.adult.AdultEligibilityResult
-import com.example.adult.AdultIsolatedStore
-import com.example.adult.AdultModeSecurityManager
-import com.example.adult.AdultRegistrationDraft
-import com.example.adult.AdultRegistrationOutcome
-import com.example.adult.AgeAssuranceProvider
-import com.example.adult.FailClosedAgeAssuranceProvider
+import com.kazistube.adultmode.data.AdultAuthResult
+import com.kazistube.adultmode.data.AdultEligibilityResult
+import com.kazistube.adultmode.data.AdultIsolatedStore
+import com.kazistube.adultmode.data.AdultRegistrationDraft
+import com.kazistube.adultmode.data.AdultRegistrationOutcome
+import com.kazistube.adultmode.security.AdultModeSecurityManager
+import com.kazistube.adultmode.security.AgeAssuranceProvider
+import com.kazistube.adultmode.security.FailClosedAgeAssuranceProvider
 import com.example.data.db.KazisTubeDatabase
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -106,6 +106,7 @@ class AdultModeRegistrationAndDirectoryTest {
                 fatherName = "Parent Name",
                 pin = "749281",
                 confirmPin = "749281",
+                privacyConsentAccepted = true,
             )
         )
         assertTrue(result.isFailure)
@@ -123,6 +124,7 @@ class AdultModeRegistrationAndDirectoryTest {
                 fatherName = "Optional Father",
                 pin = "839204",
                 confirmPin = "839204",
+                privacyConsentAccepted = true,
             )
         )
         assertTrue(result.isSuccess)
@@ -145,22 +147,22 @@ class AdultModeRegistrationAndDirectoryTest {
         val manager = AdultModeSecurityManager(context, verifiedProvider()) { fakeNowMs }
         assertTrue(
             manager.registerProfileAndPin(
-                AdultRegistrationDraft("Name", "1990-01-01", "", "123456", "123456")
+                AdultRegistrationDraft("Name", "1990-01-01", "", "123456", "123456", privacyConsentAccepted = true)
             ).isFailure
         )
         assertTrue(
             manager.registerProfileAndPin(
-                AdultRegistrationDraft("Name", "1990-01-01", "", "000000", "000000")
+                AdultRegistrationDraft("Name", "1990-01-01", "", "000000", "000000", privacyConsentAccepted = true)
             ).isFailure
         )
         assertTrue(
             manager.registerProfileAndPin(
-                AdultRegistrationDraft("Name", "1990-01-01", "", "839204", "839205")
+                AdultRegistrationDraft("Name", "1990-01-01", "", "839204", "839205", privacyConsentAccepted = true)
             ).isFailure
         )
         assertTrue(
             manager.registerProfileAndPin(
-                AdultRegistrationDraft("Name", "1990-01-01", "", "1234", "1234")
+                AdultRegistrationDraft("Name", "1990-01-01", "", "1234", "1234", privacyConsentAccepted = true)
             ).isFailure
         )
     }
@@ -169,7 +171,7 @@ class AdultModeRegistrationAndDirectoryTest {
     fun registration_parentalControlsDenied_blocksActivation() {
         val manager = AdultModeSecurityManager(context, supervisedProvider()) { fakeNowMs }
         val result = manager.registerProfileAndPin(
-            AdultRegistrationDraft("Owner", "1990-01-01", "", "839204", "839204")
+            AdultRegistrationDraft("Owner", "1990-01-01", "", "839204", "839204", privacyConsentAccepted = true)
         )
         assertTrue(result.isFailure)
         assertFalse(manager.isEnabled())
@@ -179,7 +181,7 @@ class AdultModeRegistrationAndDirectoryTest {
     fun pinLockout_andAutoSessionTimeout_workCorrectly() {
         val manager = AdultModeSecurityManager(context, verifiedProvider()) { fakeNowMs }
         val reg = manager.registerProfileAndPin(
-            AdultRegistrationDraft("Verified Owner", "1992-07-04", "Optional", "739182", "739182")
+            AdultRegistrationDraft("Verified Owner", "1992-07-04", "Optional", "739182", "739182", privacyConsentAccepted = true)
         )
         assertTrue(reg.isSuccess)
         assertTrue(reg.getOrThrow() is AdultRegistrationOutcome.Activated)
@@ -211,7 +213,7 @@ class AdultModeRegistrationAndDirectoryTest {
     fun directoryBookmarksHistoryAndDownloads_areCompletelyIsolated() = runBlocking {
         val manager = AdultModeSecurityManager(context, verifiedProvider()) { fakeNowMs }
         manager.registerProfileAndPin(
-            AdultRegistrationDraft("Owner", "1990-06-15", "", "948271", "948271")
+            AdultRegistrationDraft("Owner", "1990-06-15", "", "948271", "948271", privacyConsentAccepted = true)
         ).getOrThrow()
         val store = AdultIsolatedStore(manager)
 
@@ -261,7 +263,7 @@ class AdultModeRegistrationAndDirectoryTest {
     fun updateProfile_requiresAuth_andPersistsAcrossRestart() {
         val manager1 = AdultModeSecurityManager(context, verifiedProvider()) { fakeNowMs }
         manager1.registerProfileAndPin(
-            AdultRegistrationDraft("Initial Owner", "1991-04-12", "Initial Father", "847291", "847291")
+            AdultRegistrationDraft("Initial Owner", "1991-04-12", "Initial Father", "847291", "847291", privacyConsentAccepted = true)
         ).getOrThrow()
 
         // Active session allows updating profile
@@ -293,7 +295,7 @@ class AdultModeRegistrationAndDirectoryTest {
     fun pendingRegistration_persistsAcrossRestart_andStaysFailClosed() {
         val manager1 = AdultModeSecurityManager(context, FailClosedAgeAssuranceProvider) { fakeNowMs }
         val reg = manager1.registerProfileAndPin(
-            AdultRegistrationDraft("Pending Owner", "1994-09-01", "Parent", "729418", "729418")
+            AdultRegistrationDraft("Pending Owner", "1994-09-01", "Parent", "729418", "729418", privacyConsentAccepted = true)
         ).getOrThrow()
         assertTrue(reg is AdultRegistrationOutcome.PendingExternalAssurance)
 
@@ -308,7 +310,7 @@ class AdultModeRegistrationAndDirectoryTest {
     fun updateDirectorySite_validatesUrls_andPersistsAcrossRestart() {
         val manager1 = AdultModeSecurityManager(context, verifiedProvider()) { fakeNowMs }
         manager1.registerProfileAndPin(
-            AdultRegistrationDraft("Owner", "1990-06-15", "", "948271", "948271")
+            AdultRegistrationDraft("Owner", "1990-06-15", "", "948271", "948271", privacyConsentAccepted = true)
         ).getOrThrow()
         val store1 = AdultIsolatedStore(manager1)
 

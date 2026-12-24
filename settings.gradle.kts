@@ -25,3 +25,4 @@ dependencyResolutionManagement {
 rootProject.name = "KazisTube"
 
 include(":app")
+include(":adult-mode")

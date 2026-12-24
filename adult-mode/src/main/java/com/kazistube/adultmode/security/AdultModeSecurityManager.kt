@@ -1,4 +1,4 @@
-package com.example.adult
+package com.kazistube.adultmode.security
 
 import android.app.KeyguardManager
 import android.content.Context
@@ -8,6 +8,12 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import com.kazistube.adultmode.data.AdultAuthResult
+import com.kazistube.adultmode.data.AdultEligibilityResult
+import com.kazistube.adultmode.data.AdultProfileSummary
+import com.kazistube.adultmode.data.AdultRegistrationDraft
+import com.kazistube.adultmode.data.AdultRegistrationOutcome
+import com.kazistube.adultmode.data.AdultSecurityEvent
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -25,60 +31,8 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
 
 /**
- * Result of device supervision and age-assurance checks.
- * Adult Mode strictly follows a fail-closed model: anything other than [VerifiedAdult]
- * keeps the module disabled and blocks access.
- */
-sealed class AdultEligibilityResult {
-    data class VerifiedAdult(val providerHost: String, val expiresAtEpochMs: Long) : AdultEligibilityResult()
-    data class PendingExternalVerification(val reason: String) : AdultEligibilityResult()
-    data class DeniedSupervised(val reason: String) : AdultEligibilityResult()
-    data class DeniedUnderage(val reason: String) : AdultEligibilityResult()
-    data class DeniedUnavailable(val reason: String) : AdultEligibilityResult()
-}
-
-/**
- * Result of verifying the primary Adult Mode credential.
- */
-sealed class AdultAuthResult {
-    data class Success(val sessionToken: String, val expiresAtEpochMs: Long) : AdultAuthResult()
-    data class LockedOut(val retryAfterSeconds: Long, val message: String) : AdultAuthResult()
-    data class InvalidCredential(val remainingBeforeDelay: Int, val message: String) : AdultAuthResult()
-    data class Denied(val message: String) : AdultAuthResult()
-    data object NotConfigured : AdultAuthResult()
-}
-
-/**
- * Minimal stored security state encrypted at rest with Android Keystore AES-256-GCM.
- * Never holds plaintext credentials, ID documents, biometrics, or birthdates.
- */
-data class AdultSecurityEvent(
-    val timestampMs: Long,
-    val eventCode: String,
-)
-
-data class AdultRegistrationDraft(
-    val fullName: String,
-    val dateOfBirthIso: String,
-    val fatherName: String,
-    val pin: String,
-    val confirmPin: String,
-)
-
-sealed class AdultRegistrationOutcome {
-    data class Activated(val sessionToken: String) : AdultRegistrationOutcome()
-    data class PendingExternalAssurance(val calculatedAge: Int, val reason: String) : AdultRegistrationOutcome()
-}
-
-data class AdultProfileSummary(
-    val fullName: String,
-    val fatherName: String,
-    val registeredPendingAssurance: Boolean,
-)
-
-/**
  * Interface for privacy-preserving external age-assurance providers.
- * Implementations must NOT collect or persist raw ID documents or biometrics locally.
+ * Implementations must NOT collect or persist raw ID documents, selfies, or biometrics locally.
  */
 interface AgeAssuranceProvider {
     fun evaluate(
@@ -92,10 +46,10 @@ interface AgeAssuranceProvider {
 
 /**
  * Default fail-closed age-assurance provider:
- * - Denies supervised / restricted / demo accounts.
- * - Does NOT accept a self-declared birthday, checkbox, or PIN as legal age verification.
- * - Only returns [AdultEligibilityResult.VerifiedAdult] if a valid, non-expired
- *   external verification attestation exists.
+ * - Denies supervised, restricted, or demo accounts.
+ * - Never treats self-declared Date of Birth, checkbox, name, or PIN as legal proof of adulthood.
+ * - Returns [AdultEligibilityResult.VerifiedAdult] ONLY when a valid, non-expired external
+ *   verification attestation exists.
  */
 object FailClosedAgeAssuranceProvider : AgeAssuranceProvider {
     override fun evaluate(
@@ -118,15 +72,13 @@ object FailClosedAgeAssuranceProvider : AgeAssuranceProvider {
             )
         }
         return AdultEligibilityResult.PendingExternalVerification(
-            "Self-declared birthdays and PINs cannot verify legal age. Configure and complete a verified privacy-preserving HTTPS age-assurance check before enabling Adult Mode."
+            "No external age-assurance provider is configured. Self-declared birthdays and PINs cannot prove legal adulthood, so Adult Mode remains disabled until verified."
         )
     }
 }
 
 /**
  * Checks Android OS signals for supervised, restricted, or demo accounts.
- * Note: Android does not expose a universal private Family Link flag to all third-party
- * apps; this reports reliably detectable OS supervision/restriction flags honestly.
  */
 object DeviceSupervisionChecker {
     fun check(context: Context): String? {
@@ -145,10 +97,7 @@ object DeviceSupervisionChecker {
                     UserManager.DISALLOW_CONFIG_DATE_TIME,
                 )
                 val activeCount = restrictedFlags.count { restrictions.getBoolean(it, false) }
-                // Multiple locked-down administrative restrictions strongly indicate a supervised/child/managed profile
-                if (activeCount >= 2 || restrictions.getBoolean(UserManager.DISALLOW_INSTALL_APPS, false) &&
-                    restrictions.getBoolean(UserManager.DISALLOW_MODIFY_ACCOUNTS, false)
-                ) {
+                if (activeCount >= 2) {
                     return "This account has active parental or administrative restrictions. Adult Mode cannot be enabled."
                 }
             }
@@ -158,14 +107,14 @@ object DeviceSupervisionChecker {
 }
 
 /**
- * Hardened, fail-closed security manager for the optional hidden Adult Mode.
+ * Hardened, fail-closed security manager for the isolated :adult-mode module.
  *
- * Safeguards:
- * - Separate Android Keystore AES-256-GCM key alias (`kazistube_adult_mode_key_v1`) with StrongBox request when available.
- * - Salted PBKDF2WithHmacSHA256 (210,000 iterations, 32-byte salt, constant-time compare).
- * - Persisted escalating rate limiting & lockout (cannot be reset by app restart).
- * - Short-lived in-memory-only session (always cleared on process death, background, screen lock, or timeout).
- * - Zero plaintext credentials, ID docs, URLs, or sensitive content in logs or storage.
+ * Protections:
+ * - Separate Android Keystore AES-256-GCM key (`kazistube_adult_mode_key_v1`), StrongBox when available.
+ * - Salted PBKDF2WithHmacSHA256 (210,000 iterations, 32-byte random salt, constant-time compare).
+ * - Persisted escalating rate limiting & lockout (survives app restarts).
+ * - In-memory-only short-lived session (cleared on app background, screen lock, restart, or timeout).
+ * - Zero plaintext PINs, raw DOBs, ID docs, URLs, or secrets in storage or audit events.
  */
 class AdultModeSecurityManager(
     private val context: Context,
@@ -183,7 +132,6 @@ class AdultModeSecurityManager(
     private val stateFile: File get() = File(isolatedRootDir, "security_state.enc")
     private val secureRandom = SecureRandom()
 
-    // In-memory-only session state (never persisted to disk, Bundle, SavedStateHandle, or Room)
     @Volatile
     private var activeSessionToken: String? = null
     @Volatile
@@ -196,6 +144,7 @@ class AdultModeSecurityManager(
         private set
 
     private data class PersistedState(
+        val introSeen: Boolean = false,
         val enabled: Boolean = false,
         val passwordHashB64: String = "",
         val passwordSaltB64: String = "",
@@ -210,9 +159,19 @@ class AdultModeSecurityManager(
         val ageExpiresAtMs: Long = 0L,
         val fullName: String = "",
         val fatherName: String = "",
+        val privacyConsentAccepted: Boolean = false,
         val registeredPendingAssurance: Boolean = false,
         val events: List<AdultSecurityEvent> = emptyList(),
     )
+
+    fun hasSeenIntro(): Boolean = readState()?.introSeen == true
+
+    fun markIntroSeen() {
+        val current = readState() ?: PersistedState()
+        if (!current.introSeen) {
+            writeState(current.copy(introSeen = true))
+        }
+    }
 
     fun isEnabled(): Boolean {
         val state = readState() ?: return false
@@ -230,6 +189,16 @@ class AdultModeSecurityManager(
         return state.registeredPendingAssurance && !state.enabled
     }
 
+    fun hasAnyAccountData(): Boolean {
+        val state = readState() ?: return false
+        return state.enabled || state.registeredPendingAssurance || state.passwordHashB64.isNotBlank()
+    }
+
+    fun isDisabledWithSavedAccount(): Boolean {
+        val state = readState() ?: return false
+        return !state.enabled && !state.registeredPendingAssurance && state.passwordHashB64.isNotBlank()
+    }
+
     fun getAuthenticatedProfileSummary(): AdultProfileSummary? {
         if (!isSessionValid()) return null
         val state = readState() ?: return null
@@ -237,13 +206,10 @@ class AdultModeSecurityManager(
             fullName = state.fullName,
             fatherName = state.fatherName,
             registeredPendingAssurance = state.registeredPendingAssurance,
+            privacyConsentAccepted = state.privacyConsentAccepted,
         )
     }
 
-    /**
-     * Updates the owner's saved profile label fields after active authentication.
-     * Raw DOB is never stored; profile fields remain encrypted at rest with AES-256-GCM.
-     */
     fun updateProfile(fullName: String, fatherName: String): Result<AdultProfileSummary> {
         if (!isSessionValid()) return Result.failure(SecurityException("Authentication required."))
         val current = readState() ?: return Result.failure(IllegalStateException("Module not configured."))
@@ -257,6 +223,7 @@ class AdultModeSecurityManager(
                 fullName = cleanName,
                 fatherName = cleanFather,
                 registeredPendingAssurance = updated.registeredPendingAssurance,
+                privacyConsentAccepted = updated.privacyConsentAccepted,
             )
         }
     }
@@ -267,8 +234,7 @@ class AdultModeSecurityManager(
 
     fun getRemainingLockoutSeconds(): Long {
         val state = readState() ?: return 0L
-        val remaining = (state.lockoutUntilMs - clock()) / 1000L
-        return remaining.coerceAtLeast(0L)
+        return ((state.lockoutUntilMs - clock()) / 1000L).coerceAtLeast(0L)
     }
 
     fun getFailedAttemptsCount(): Int = readState()?.failedAttempts ?: 0
@@ -327,9 +293,7 @@ class AdultModeSecurityManager(
         val timeoutSec = getSessionTimeoutSec()
         val now = clock()
         lastActivityMs = now
-        if (timeoutSec > 0) {
-            sessionExpiresAtMs = now + (timeoutSec * 1000L)
-        }
+        sessionExpiresAtMs = if (timeoutSec > 0) now + (timeoutSec * 1000L) else now + 10_000L
     }
 
     fun lockSession(reason: String = "MANUAL_LOCK") {
@@ -342,10 +306,6 @@ class AdultModeSecurityManager(
         }
     }
 
-    /**
-     * Validates password strength: minimum 8 characters, requires both letters and digits
-     * OR 10+ characters of varied symbols/chars, rejects repeated/common weak passwords.
-     */
     fun validateCredentialStrength(credential: String): String? {
         if (credential.length < 8) {
             return "Credential must be at least 8 characters long."
@@ -370,14 +330,10 @@ class AdultModeSecurityManager(
         return null
     }
 
-    /**
-     * Validates a dedicated Adult Mode PIN (6–16 characters).
-     * Rejects repeated digits, common weak PINs, and ascending/descending runs.
-     */
     fun validatePinStrength(pin: String): String? {
         val clean = pin.trim()
         if (clean.length < 6) {
-            return "Adult Mode PIN must be at least 6 characters or digits."
+            return "Adult Mode PIN must be at least 6 digits or characters."
         }
         if (clean.length > 16) {
             return "Adult Mode PIN must be 16 characters or fewer."
@@ -397,13 +353,12 @@ class AdultModeSecurityManager(
     }
 
     /**
-     * Processes the Adult Mode registration form safely:
-     * 1. Checks Android supervision/parental-control restrictions first.
-     * 2. Calculates age strictly from Date of Birth (`YYYY-MM-DD`). Raw DOB is NEVER persisted.
-     * 3. Rejects under-18 or invalid DOB immediately and keeps Adult Mode disabled.
-     * 4. Validates strong PIN + exact confirmation and hashes with PBKDF2-HMAC-SHA256.
-     * 5. Keeps Adult Mode FAIL-CLOSED (`PendingExternalAssurance`) unless a verified external
-     *    age-assurance provider confirms eligibility (never accepts self-declared DOB/name/father's name as proof).
+     * Validates and saves first-time registration encrypted at rest.
+     * - Requires privacy consent acceptance.
+     * - Calculates age strictly from YYYY-MM-DD (raw DOB is NEVER persisted).
+     * - Rejects under-18 or invalid dates immediately.
+     * - Keeps Adult Mode FAIL-CLOSED (`PendingExternalAssurance`) unless an external
+     *   age-assurance provider confirms eligibility.
      */
     fun registerProfileAndPin(draft: AdultRegistrationDraft): Result<AdultRegistrationOutcome> {
         val supervision = DeviceSupervisionChecker.check(context)
@@ -411,18 +366,25 @@ class AdultModeSecurityManager(
             appendEvent("SUPERVISION_DENIED")
             return Result.failure(SecurityException(supervision))
         }
+        if (!draft.privacyConsentAccepted) {
+            return Result.failure(IllegalArgumentException("Please review and accept the privacy notice and consent to continue."))
+        }
         val age = calculateAgeYears(draft.dateOfBirthIso.trim(), clock())
-            ?: return Result.failure(IllegalArgumentException("Enter a valid Date of Birth in YYYY-MM-DD format."))
+            ?: return Result.failure(IllegalArgumentException("Select a valid Date of Birth in YYYY-MM-DD format."))
         if (age < MINIMUM_AGE_YEARS) {
             appendEvent("UNDERAGE_REJECTED")
-            return Result.failure(SecurityException("Access denied: You must be at least 18 years old to register for Adult Mode."))
+            return Result.failure(SecurityException("Access denied: You must be at least 18 years old."))
+        }
+        val cleanName = draft.fullName.trim().take(80)
+        if (cleanName.isBlank()) {
+            return Result.failure(IllegalArgumentException("Please enter your Full Name."))
         }
         val pinErr = validatePinStrength(draft.pin)
         if (pinErr != null) {
             return Result.failure(IllegalArgumentException(pinErr))
         }
         if (draft.pin != draft.confirmPin) {
-            return Result.failure(IllegalArgumentException("Adult Mode PIN and confirmation do not match."))
+            return Result.failure(IllegalArgumentException("PIN and confirmation do not match."))
         }
 
         val current = readState() ?: PersistedState()
@@ -438,11 +400,11 @@ class AdultModeSecurityManager(
 
         val salt = ByteArray(32).also { secureRandom.nextBytes(it) }
         val hash = hashCredential(draft.pin.toCharArray(), salt, DEFAULT_PBKDF2_ITERATIONS)
-        val cleanName = draft.fullName.trim().take(80)
         val cleanFatherName = draft.fatherName.trim().take(80)
 
         return if (eligibility is AdultEligibilityResult.VerifiedAdult) {
             val updated = current.copy(
+                introSeen = true,
                 enabled = true,
                 passwordSaltB64 = Base64.encodeToString(salt, Base64.NO_WRAP),
                 passwordHashB64 = Base64.encodeToString(hash, Base64.NO_WRAP),
@@ -451,6 +413,7 @@ class AdultModeSecurityManager(
                 lockoutUntilMs = 0L,
                 fullName = cleanName,
                 fatherName = cleanFatherName,
+                privacyConsentAccepted = true,
                 registeredPendingAssurance = false,
             )
             val writeRes = writeState(updated)
@@ -458,16 +421,17 @@ class AdultModeSecurityManager(
                 return Result.failure(writeRes.exceptionOrNull() ?: IllegalStateException("Keystore error"))
             }
             appendEvent("MODULE_ENABLED")
-            val token = startFreshSession(updated.sessionTimeoutSec)
-            Result.success(AdultRegistrationOutcome.Activated(token))
+            Result.success(AdultRegistrationOutcome.Activated(startFreshSession(updated.sessionTimeoutSec)))
         } else {
-            // Fail-closed: save hashed PIN & optional profile metadata encrypted, but keep module DISABLED
             val reason = when (eligibility) {
                 is AdultEligibilityResult.PendingExternalVerification -> eligibility.reason
                 is AdultEligibilityResult.DeniedUnavailable -> eligibility.reason
-                else -> "External privacy-preserving age verification is required before activation."
+                is AdultEligibilityResult.DeniedSupervised -> eligibility.reason
+                is AdultEligibilityResult.DeniedUnderage -> eligibility.reason
+                is AdultEligibilityResult.VerifiedAdult -> ""
             }
-            val pendingState = current.copy(
+            val pending = current.copy(
+                introSeen = true,
                 enabled = false,
                 passwordSaltB64 = Base64.encodeToString(salt, Base64.NO_WRAP),
                 passwordHashB64 = Base64.encodeToString(hash, Base64.NO_WRAP),
@@ -476,9 +440,10 @@ class AdultModeSecurityManager(
                 lockoutUntilMs = 0L,
                 fullName = cleanName,
                 fatherName = cleanFatherName,
+                privacyConsentAccepted = true,
                 registeredPendingAssurance = true,
             )
-            val writeRes = writeState(pendingState)
+            val writeRes = writeState(pending)
             if (writeRes.isFailure) {
                 return Result.failure(writeRes.exceptionOrNull() ?: IllegalStateException("Keystore error"))
             }
@@ -488,9 +453,45 @@ class AdultModeSecurityManager(
     }
 
     /**
-     * Records a verified external age-assurance result (minimal metadata only:
-     * never ID documents, photos, biometrics, or birthdates).
+     * Re-enables a previously disabled Adult Mode account after verifying PIN and age assurance.
      */
+    fun reEnableWithPin(pin: String): AdultAuthResult {
+        val state = readState() ?: return AdultAuthResult.NotConfigured
+        if (state.passwordHashB64.isBlank()) return AdultAuthResult.NotConfigured
+        val eligibility = evaluateEligibility(state)
+        if (eligibility !is AdultEligibilityResult.VerifiedAdult) {
+            val msg = when (eligibility) {
+                is AdultEligibilityResult.DeniedSupervised -> eligibility.reason
+                is AdultEligibilityResult.DeniedUnderage -> eligibility.reason
+                is AdultEligibilityResult.PendingExternalVerification -> eligibility.reason
+                is AdultEligibilityResult.DeniedUnavailable -> eligibility.reason
+                is AdultEligibilityResult.VerifiedAdult -> ""
+            }
+            return AdultAuthResult.Denied(msg)
+        }
+        val now = clock()
+        if (now < state.lockoutUntilMs) {
+            val waitSec = ((state.lockoutUntilMs - now) / 1000L).coerceAtLeast(1L)
+            return AdultAuthResult.LockedOut(waitSec, "Too many failed attempts. Try again in ${formatLockoutDuration(waitSec)}.")
+        }
+        val salt = runCatching { Base64.decode(state.passwordSaltB64, Base64.NO_WRAP) }.getOrNull()
+        val expected = runCatching { Base64.decode(state.passwordHashB64, Base64.NO_WRAP) }.getOrNull()
+        if (salt == null || expected == null || salt.isEmpty() || expected.isEmpty()) {
+            return AdultAuthResult.Denied("Stored credentials cannot be verified.")
+        }
+        val candidate = hashCredential(pin.toCharArray(), salt, state.pbkdf2Iterations.coerceAtLeast(100_000))
+        val matches = MessageDigest.isEqual(expected, candidate)
+        candidate.fill(0)
+        return if (matches) {
+            val updated = state.copy(enabled = true, registeredPendingAssurance = false, failedAttempts = 0, lockoutUntilMs = 0L)
+            writeState(updated)
+            appendEvent("MODULE_REENABLED")
+            AdultAuthResult.Success(startFreshSession(updated.sessionTimeoutSec), sessionExpiresAtMs)
+        } else {
+            recordFailedAttempt(state, now)
+        }
+    }
+
     fun storeAgeVerificationAttestation(
         verifiedAdult: Boolean,
         providerHost: String,
@@ -517,10 +518,6 @@ class AdultModeSecurityManager(
         }
     }
 
-    /**
-     * Activates Adult Mode ONLY after passing supervision checks, verified age assurance,
-     * and strong primary credential rules. Fails closed otherwise.
-     */
     fun activateModule(credential: String, confirmAdult18Plus: Boolean): Result<String> {
         if (!confirmAdult18Plus) {
             return Result.failure(SecurityException("Explicit 18+ confirmation is required."))
@@ -533,7 +530,7 @@ class AdultModeSecurityManager(
                 is AdultEligibilityResult.DeniedUnderage -> eligibility.reason
                 is AdultEligibilityResult.PendingExternalVerification -> eligibility.reason
                 is AdultEligibilityResult.DeniedUnavailable -> eligibility.reason
-                else -> "Eligibility verification failed."
+                is AdultEligibilityResult.VerifiedAdult -> ""
             }
             appendEvent("ACTIVATION_DENIED")
             return Result.failure(SecurityException(msg))
@@ -545,24 +542,21 @@ class AdultModeSecurityManager(
         val salt = ByteArray(32).also { secureRandom.nextBytes(it) }
         val hash = hashCredential(credential.toCharArray(), salt, DEFAULT_PBKDF2_ITERATIONS)
         val updated = current.copy(
+            introSeen = true,
             enabled = true,
             passwordSaltB64 = Base64.encodeToString(salt, Base64.NO_WRAP),
             passwordHashB64 = Base64.encodeToString(hash, Base64.NO_WRAP),
             pbkdf2Iterations = DEFAULT_PBKDF2_ITERATIONS,
             failedAttempts = 0,
             lockoutUntilMs = 0L,
+            privacyConsentAccepted = true,
         )
         val writeRes = writeState(updated)
         if (writeRes.isFailure) return Result.failure(writeRes.exceptionOrNull() ?: IllegalStateException("Keystore error"))
         appendEvent("MODULE_ENABLED")
-        val token = startFreshSession(updated.sessionTimeoutSec)
-        return Result.success(token)
+        return Result.success(startFreshSession(updated.sessionTimeoutSec))
     }
 
-    /**
-     * Authenticates primary credential with constant-time PBKDF2 verification and
-     * persisted escalating brute-force lockouts.
-     */
     fun authenticate(credential: String): AdultAuthResult {
         val state = readState() ?: return AdultAuthResult.NotConfigured
         if (!state.enabled || state.passwordHashB64.isBlank()) {
@@ -577,7 +571,7 @@ class AdultModeSecurityManager(
                 is AdultEligibilityResult.PendingExternalVerification -> eligibility.reason
                 is AdultEligibilityResult.DeniedUnderage -> eligibility.reason
                 is AdultEligibilityResult.DeniedUnavailable -> eligibility.reason
-                else -> "Access denied."
+                is AdultEligibilityResult.VerifiedAdult -> ""
             }
             return AdultAuthResult.Denied(msg)
         }
@@ -608,35 +602,35 @@ class AdultModeSecurityManager(
             appendEvent("AUTH_SUCCESS")
             AdultAuthResult.Success(token, sessionExpiresAtMs)
         } else {
-            val attempts = state.failedAttempts + 1
-            val lockoutMs = computeLockoutDelayMs(attempts)
-            val nextLockout = if (lockoutMs > 0L) now + lockoutMs else 0L
-            writeState(state.copy(failedAttempts = attempts, lockoutUntilMs = nextLockout))
-            appendEvent(if (lockoutMs > 0L) "LOCKOUT_TRIGGERED" else "AUTH_FAILED")
-            if (lockoutMs > 0L) {
-                val waitSec = (lockoutMs / 1000L).coerceAtLeast(1L)
-                AdultAuthResult.LockedOut(
-                    retryAfterSeconds = waitSec,
-                    message = "Verification failed. Access temporarily locked for ${formatLockoutDuration(waitSec)}.",
-                )
-            } else {
-                val remaining = (3 - attempts).coerceAtLeast(0)
-                AdultAuthResult.InvalidCredential(
-                    remainingBeforeDelay = remaining,
-                    message = "Verification failed. Check your credential and try again.",
-                )
-            }
+            recordFailedAttempt(state, now)
         }
     }
 
-    /**
-     * Grants a short-lived session ONLY after BiometricPrompt succeeds AND the module
-     * is already enabled, eligible, and not currently locked out.
-     */
+    private fun recordFailedAttempt(state: PersistedState, now: Long): AdultAuthResult {
+        val attempts = state.failedAttempts + 1
+        val lockoutMs = computeLockoutDelayMs(attempts)
+        val nextLockout = if (lockoutMs > 0L) now + lockoutMs else 0L
+        writeState(state.copy(failedAttempts = attempts, lockoutUntilMs = nextLockout))
+        appendEvent(if (lockoutMs > 0L) "LOCKOUT_TRIGGERED" else "AUTH_FAILED")
+        return if (lockoutMs > 0L) {
+            val waitSec = (lockoutMs / 1000L).coerceAtLeast(1L)
+            AdultAuthResult.LockedOut(
+                retryAfterSeconds = waitSec,
+                message = "Incorrect PIN. Access locked for ${formatLockoutDuration(waitSec)}.",
+            )
+        } else {
+            val remaining = (3 - attempts).coerceAtLeast(0)
+            AdultAuthResult.InvalidCredential(
+                remainingBeforeDelay = remaining,
+                message = "Incorrect PIN. $remaining attempt(s) remaining before lockout.",
+            )
+        }
+    }
+
     fun grantBiometricSession(): AdultAuthResult {
         val state = readState() ?: return AdultAuthResult.NotConfigured
         if (!state.enabled || !state.biometricEnabled) {
-            return AdultAuthResult.Denied("Biometric second factor is not enabled.")
+            return AdultAuthResult.Denied("Biometric unlock is not enabled.")
         }
         val now = clock()
         if (now < state.lockoutUntilMs) {
@@ -667,10 +661,6 @@ class AdultModeSecurityManager(
         }
     }
 
-    /**
-     * Changes the primary credential. Requires verifying the current credential
-     * and immediately invalidates all active sessions.
-     */
     fun changeCredential(currentCredential: String, newCredential: String): Result<Unit> {
         val auth = authenticate(currentCredential)
         if (auth !is AdultAuthResult.Success) {
@@ -679,11 +669,10 @@ class AdultModeSecurityManager(
                 is AdultAuthResult.InvalidCredential -> auth.message
                 is AdultAuthResult.Denied -> auth.message
                 AdultAuthResult.NotConfigured -> "Module is not configured."
-                else -> "Current credential verification failed."
             }
             return Result.failure(SecurityException(msg))
         }
-        val strengthError = validateCredentialStrength(newCredential)
+        val strengthError = validatePinStrength(newCredential)
         if (strengthError != null) {
             return Result.failure(IllegalArgumentException(strengthError))
         }
@@ -697,18 +686,24 @@ class AdultModeSecurityManager(
             failedAttempts = 0,
             lockoutUntilMs = 0L,
         )
-        lockSession("CREDENTIAL_CHANGED")
+        lockSession("PIN_CHANGED")
         return writeState(updated).also { res ->
-            if (res.isSuccess) appendEvent("CREDENTIAL_CHANGED")
+            if (res.isSuccess) appendEvent("PIN_CHANGED")
         }
     }
 
     /**
-     * Disables Adult Mode immediately, locks session, clears credential verifier,
-     * and optionally deletes all isolated encrypted data.
+     * Disables Adult Mode immediately and locks access.
+     * When [keepAccountForReenable] is true, the encrypted credential hash & age attestation
+     * are preserved so the owner can re-enable later using PIN + eligibility checks.
+     * When [wipeIsolatedData] is true, all isolated files are permanently deleted.
      */
-    fun disableModule(wipeIsolatedData: Boolean): Result<Unit> {
+    fun disableModule(
+        wipeIsolatedData: Boolean,
+        keepAccountForReenable: Boolean = false,
+    ): Result<Unit> {
         lockSession("MODULE_DISABLED")
+        val existing = readState()
         if (wipeIsolatedData) {
             runCatching {
                 isolatedRootDir.listFiles()?.forEach { child ->
@@ -716,19 +711,23 @@ class AdultModeSecurityManager(
                 }
             }
         }
-        val cleared = PersistedState(
-            enabled = false,
-            events = listOf(AdultSecurityEvent(clock(), if (wipeIsolatedData) "DISABLED_AND_WIPED" else "MODULE_DISABLED")),
-        )
-        return writeState(cleared)
+        val nextState = if (keepAccountForReenable && existing != null && !wipeIsolatedData) {
+            existing.copy(
+                enabled = false,
+                events = (existing.events + AdultSecurityEvent(clock(), "MODULE_DISABLED")).takeLast(MAX_EVENT_LOG),
+            )
+        } else {
+            PersistedState(
+                introSeen = false,
+                enabled = false,
+                events = listOf(AdultSecurityEvent(clock(), if (wipeIsolatedData) "DISABLED_AND_WIPED" else "MODULE_DISABLED")),
+            )
+        }
+        return writeState(nextState)
     }
 
-    /**
-     * Emergency reset when owner is locked out or Keystore key was invalidated.
-     * NEVER bypasses old credentials or exposes previously encrypted data.
-     */
     fun emergencyResetAndWipe() {
-        lockSession("EMERGENCY_RESET")
+        lockSession("ACCOUNT_DELETED")
         runCatching {
             isolatedRootDir.listFiles()?.forEach { child ->
                 if (child.name != ".nomedia") child.deleteRecursively()
@@ -742,7 +741,6 @@ class AdultModeSecurityManager(
         testOnlySoftwareKey = null
     }
 
-    // Encrypt / Decrypt helpers reused by AdultIsolatedStore (Android Keystore AES-256-GCM)
     fun encryptBytes(plainBytes: ByteArray): ByteArray {
         val key = getOrCreateSecretKey()
         val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
@@ -776,7 +774,7 @@ class AdultModeSecurityManager(
         val now = clock()
         activeSessionToken = token
         lastActivityMs = now
-        sessionExpiresAtMs = if (timeoutSec > 0) now + (timeoutSec * 1000L) else now + (60L * 1000L)
+        sessionExpiresAtMs = if (timeoutSec > 0) now + (timeoutSec * 1000L) else now + 10_000L
         return token
     }
 
@@ -790,8 +788,7 @@ class AdultModeSecurityManager(
         if (!stateFile.exists() || stateFile.length() == 0L) return null
         return try {
             val raw = stateFile.readBytes()
-            val jsonStr = String(decryptBytes(raw), Charsets.UTF_8)
-            val o = JSONObject(jsonStr)
+            val o = JSONObject(String(decryptBytes(raw), Charsets.UTF_8))
             val eventsArr = o.optJSONArray("events") ?: JSONArray()
             val events = buildList {
                 for (i in 0 until eventsArr.length()) {
@@ -801,6 +798,7 @@ class AdultModeSecurityManager(
             }
             keyInvalidatedError = null
             PersistedState(
+                introSeen = o.optBoolean("introSeen", false),
                 enabled = o.optBoolean("enabled", false),
                 passwordHashB64 = o.optString("hash", ""),
                 passwordSaltB64 = o.optString("salt", ""),
@@ -815,6 +813,7 @@ class AdultModeSecurityManager(
                 ageExpiresAtMs = o.optLong("ageExp", 0L),
                 fullName = o.optString("fullName", ""),
                 fatherName = o.optString("fatherName", ""),
+                privacyConsentAccepted = o.optBoolean("consent", false),
                 registeredPendingAssurance = o.optBoolean("regPending", false),
                 events = events,
             )
@@ -839,6 +838,7 @@ class AdultModeSecurityManager(
                 }
             }
             val json = JSONObject().apply {
+                put("introSeen", state.introSeen)
                 put("enabled", state.enabled)
                 put("hash", state.passwordHashB64)
                 put("salt", state.passwordSaltB64)
@@ -853,6 +853,7 @@ class AdultModeSecurityManager(
                 put("ageExp", state.ageExpiresAtMs)
                 put("fullName", state.fullName)
                 put("fatherName", state.fatherName)
+                put("consent", state.privacyConsentAccepted)
                 put("regPending", state.registeredPendingAssurance)
                 put("events", eventsArr)
             }.toString()
@@ -873,7 +874,6 @@ class AdultModeSecurityManager(
             if (existing != null) return existing
             createKeystoreAesKey(useStrongBox = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
         } catch (_: Throwable) {
-            // Only reachable in pure JVM / Robolectric environments without AndroidKeyStore HAL
             testOnlySoftwareKey ?: run {
                 if (isRobolectricOrJvmTest()) {
                     val kg = KeyGenerator.getInstance("AES").apply { init(256) }
@@ -925,8 +925,6 @@ class AdultModeSecurityManager(
     }
 
     companion object {
-        // Fallback in-memory key strictly for JVM/Robolectric tests when AndroidKeyStore HAL is unavailable.
-        // Shared across instances to mirror persistent AndroidKeyStore alias behavior across app restarts.
         @Volatile
         private var testOnlySoftwareKey: SecretKey? = null
 
@@ -939,10 +937,6 @@ class AdultModeSecurityManager(
         const val MAX_TIMEOUT_SEC = 300
         private const val MAX_EVENT_LOG = 50
 
-        /**
-         * Accurately calculates age in completed years from an ISO `YYYY-MM-DD` date string.
-         * Returns `null` if format is invalid, calendar day doesn't exist (e.g. Feb 30), or date is in the future.
-         */
         fun calculateAgeYears(dobIso: String, nowMs: Long = System.currentTimeMillis()): Int? {
             val match = Regex("^(\\d{4})-(\\d{2})-(\\d{2})$").matchEntire(dobIso.trim()) ?: return null
             val year = match.groupValues[1].toIntOrNull() ?: return null
@@ -979,10 +973,10 @@ class AdultModeSecurityManager(
         }
 
         fun computeLockoutDelayMs(failedAttempts: Int): Long = when {
-            failedAttempts >= 10 -> 60 * 60 * 1000L // 60 minutes
-            failedAttempts >= 7 -> 15 * 60 * 1000L  // 15 minutes
-            failedAttempts >= 5 -> 2 * 60 * 1000L   // 2 minutes
-            failedAttempts >= 3 -> 30 * 1000L       // 30 seconds
+            failedAttempts >= 10 -> 60 * 60 * 1000L
+            failedAttempts >= 7 -> 15 * 60 * 1000L
+            failedAttempts >= 5 -> 2 * 60 * 1000L
+            failedAttempts >= 3 -> 30 * 1000L
             else -> 0L
         }
 

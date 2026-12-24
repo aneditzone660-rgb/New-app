@@ -72,7 +72,7 @@ jobs:
           fi
 
       - name: Run unit tests
-        run: ./gradlew :app:testDebugUnitTest --stacktrace
+        run: ./gradlew :adult-mode:testDebugUnitTest :app:testDebugUnitTest --stacktrace
 
       - name: Assemble Debug APK
         run: ./gradlew :app:assembleDebug --stacktrace

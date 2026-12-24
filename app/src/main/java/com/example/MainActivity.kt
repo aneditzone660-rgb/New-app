@@ -440,10 +440,15 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
                                 onOpenRestrictedGate = { viewModel.openOverlay(ActiveOverlay.ADULT_MODE) },
                             )
 
-                            ActiveOverlay.ADULT_MODE -> com.example.ui.screens.AdultModeScreen(
+                            ActiveOverlay.ADULT_MODE -> com.kazistube.adultmode.ui.AdultModeFeature(
                                 security = viewModel.adultSecurity,
                                 isolatedStore = viewModel.adultStore,
                                 isUnlocked = isAdultModeUnlocked,
+                                isDarkTheme = when (themeMode) {
+                                    ThemeMode.DARK -> true
+                                    ThemeMode.LIGHT -> false
+                                    ThemeMode.SYSTEM -> androidx.compose.foundation.isSystemInDarkTheme()
+                                },
                                 onAuthenticated = viewModel::unlockAdultMode,
                                 onLockAndClose = { viewModel.closeOverlay() },
                                 onShowMessage = viewModel::emitMessage,

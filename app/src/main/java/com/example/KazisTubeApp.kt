@@ -33,10 +33,10 @@ class KazisTubeApp : Application(), ImageLoaderFactory {
     lateinit var vaultCrypto: VaultCryptoManager
         private set
 
-    lateinit var adultSecurity: com.example.adult.AdultModeSecurityManager
+    lateinit var adultSecurity: com.kazistube.adultmode.security.AdultModeSecurityManager
         private set
 
-    lateinit var adultStore: com.example.adult.AdultIsolatedStore
+    lateinit var adultStore: com.kazistube.adultmode.data.AdultIsolatedStore
         private set
 
     override fun onCreate() {
@@ -46,8 +46,8 @@ class KazisTubeApp : Application(), ImageLoaderFactory {
         repository = KazisRepository(database, workspaceDatabase)
         extractorEngine = MediaExtractorEngine()
         vaultCrypto = VaultCryptoManager(this)
-        adultSecurity = com.example.adult.AdultModeSecurityManager(this)
-        adultStore = com.example.adult.AdultIsolatedStore(adultSecurity)
+        adultSecurity = com.kazistube.adultmode.security.AdultModeSecurityManager(this)
+        adultStore = com.kazistube.adultmode.data.AdultIsolatedStore(adultSecurity)
         downloadManager = KazisDownloadManager(
             context = this,
             repository = repository,

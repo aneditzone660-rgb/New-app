@@ -1,0 +1,874 @@
+package com.kazistube.adultmode.ui.screens
+
+import android.app.DatePickerDialog
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.CalendarMonth
+import androidx.compose.material.icons.rounded.DeleteForever
+import androidx.compose.material.icons.rounded.Fingerprint
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.PrivacyTip
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
+import com.kazistube.adultmode.data.AdultAuthResult
+import com.kazistube.adultmode.data.AdultBrowserIsolationStatus
+import com.kazistube.adultmode.data.AdultEligibilityResult
+import com.kazistube.adultmode.data.AdultRegistrationDraft
+import com.kazistube.adultmode.data.AdultRegistrationOutcome
+import com.kazistube.adultmode.security.AdultModeSecurityManager
+import com.kazistube.adultmode.ui.AdultAmber
+import com.kazistube.adultmode.ui.AdultAmberContainer
+import com.kazistube.adultmode.ui.AdultEmerald
+import com.kazistube.adultmode.ui.AdultEmeraldContainer
+import com.kazistube.adultmode.ui.AdultRose
+import com.kazistube.adultmode.ui.AdultRoseContainer
+import com.kazistube.adultmode.ui.components.AdultBadgePill
+import com.kazistube.adultmode.ui.components.AdultConfirmDialog
+import com.kazistube.adultmode.ui.components.AdultPinField
+import com.kazistube.adultmode.ui.components.AdultTopBar
+import kotlinx.coroutines.delay
+import java.util.Calendar
+import java.util.Locale
+
+@Composable
+internal fun AdultIntroScreen(
+    isolationStatus: AdultBrowserIsolationStatus,
+    onContinue: () -> Unit,
+    onClose: () -> Unit,
+) {
+    Scaffold(
+        topBar = {
+            AdultTopBar(
+                title = "Adult Mode (18+)",
+                subtitle = "Private & Isolated Module",
+                onBack = onClose,
+            )
+        }
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Column(
+                modifier = Modifier.widthIn(max = 560.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier.size(76.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Shield,
+                            contentDescription = "Protected Adult Mode",
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.size(40.dp),
+                        )
+                    }
+                }
+
+                AdultBadgePill(
+                    label = "RESTRICTED 18+ • DISABLED BY DEFAULT",
+                    containerColor = AdultAmberContainer,
+                    contentColor = AdultAmber,
+                    icon = Icons.Rounded.Lock,
+                )
+
+                Text(
+                    text = "Separate, Encrypted Private Space",
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center,
+                )
+
+                Text(
+                    text = "Adult Mode is isolated from the normal KazisTube browser, gallery, bookmarks, history, and downloads. It stays locked and hidden from the Home screen.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                )
+
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                    shape = RoundedCornerShape(18.dp),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        IntroFeatureRow(
+                            icon = Icons.Rounded.Security,
+                            title = "Keystore AES-256-GCM Encryption",
+                            body = "Credentials and records use a dedicated Android Keystore key with salted PBKDF2 hashing.",
+                        )
+                        IntroFeatureRow(
+                            icon = Icons.Rounded.VerifiedUser,
+                            title = "Strict Eligibility (Fail-Closed)",
+                            body = "Self-declared birthdays or PINs alone cannot bypass age assurance. Access stays locked on supervised devices or without verified eligibility.",
+                        )
+                        IntroFeatureRow(
+                            icon = Icons.Rounded.PrivacyTip,
+                            title = isolationStatus.modeLabel,
+                            body = isolationStatus.details,
+                        )
+                    }
+                }
+
+                Button(
+                    onClick = onContinue,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp)
+                        .testTag("adult_intro_continue_button"),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Text("Continue to Registration", fontWeight = FontWeight.SemiBold)
+                }
+
+                TextButton(
+                    onClick = onClose,
+                    modifier = Modifier.testTag("adult_intro_cancel_button"),
+                ) {
+                    Text("Not Now — Return to KazisTube")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun IntroFeatureRow(icon: ImageVector, title: String, body: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier
+                .padding(top = 2.dp)
+                .size(22.dp),
+        )
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            Text(body, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+internal fun AdultRegistrationScreen(
+    security: AdultModeSecurityManager,
+    onActivated: () -> Unit,
+    onPendingAssurance: () -> Unit,
+    onBack: () -> Unit,
+    onShowMessage: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    var fullName by remember { mutableStateOf("") }
+    var fatherName by remember { mutableStateOf("") }
+    var dobIso by remember { mutableStateOf("") }
+    var pin by remember { mutableStateOf("") }
+    var confirmPin by remember { mutableStateOf("") }
+    var consentChecked by remember { mutableStateOf(false) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    val calculatedAge = remember(dobIso) {
+        if (dobIso.isBlank()) null else AdultModeSecurityManager.calculateAgeYears(dobIso)
+    }
+
+    val openDatePicker: () -> Unit = {
+        val cal = Calendar.getInstance()
+        val initYear = dobIso.take(4).toIntOrNull() ?: (cal.get(Calendar.YEAR) - 20)
+        val initMonth = (dobIso.substringAfter('-', "").substringBefore('-').toIntOrNull()?.minus(1)) ?: 0
+        val initDay = dobIso.substringAfterLast('-', "").toIntOrNull() ?: 1
+        DatePickerDialog(
+            context,
+            { _, year, month, day ->
+                dobIso = String.format(Locale.US, "%04d-%02d-%02d", year, month + 1, day)
+                errorMessage = null
+            },
+            initYear,
+            initMonth.coerceIn(0, 11),
+            initDay.coerceIn(1, 31),
+        ).apply {
+            datePicker.maxDate = System.currentTimeMillis()
+            show()
+        }
+    }
+
+    Scaffold(
+        topBar = {
+            AdultTopBar(
+                title = "First-Time Registration",
+                subtitle = "18+ Setup & Private PIN",
+                onBack = onBack,
+            )
+        }
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 14.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Column(
+                modifier = Modifier.widthIn(max = 560.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Surface(
+                    color = AdultAmberContainer,
+                    contentColor = AdultAmber,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        Icon(Icons.Rounded.WarningAmber, contentDescription = null, modifier = Modifier.size(20.dp))
+                        Text(
+                            text = "Your Date of Birth is used ONLY in memory to check age and is never saved to disk. Self-declared birthdays do not bypass external age assurance.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = fullName,
+                    onValueChange = { fullName = it.take(80); errorMessage = null },
+                    label = { Text("Full Name *") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("adult_reg_full_name"),
+                )
+
+                OutlinedTextField(
+                    value = dobIso,
+                    onValueChange = { dobIso = it.take(10); errorMessage = null },
+                    label = { Text("Date of Birth (YYYY-MM-DD) *") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    trailingIcon = {
+                        androidx.compose.material3.IconButton(
+                            onClick = openDatePicker,
+                            modifier = Modifier.testTag("adult_reg_dob_picker"),
+                        ) {
+                            Icon(Icons.Rounded.CalendarMonth, contentDescription = "Pick Date of Birth")
+                        }
+                    },
+                    supportingText = {
+                        when {
+                            calculatedAge == null && dobIso.isNotBlank() ->
+                                Text("Enter a valid past date in YYYY-MM-DD format.", color = AdultRose)
+                            calculatedAge != null && calculatedAge < 18 ->
+                                Text("Calculated age: $calculatedAge — Access restricted to 18+.", color = AdultRose)
+                            calculatedAge != null ->
+                                Text("Calculated age: $calculatedAge years (eligible range — external verification may still apply).", color = AdultEmerald)
+                            else ->
+                                Text("Tap the calendar icon to select your birth date.")
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("adult_reg_dob"),
+                )
+
+                OutlinedTextField(
+                    value = fatherName,
+                    onValueChange = { fatherName = it.take(80) },
+                    label = { Text("Father's Name (optional)") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("adult_reg_father_name"),
+                )
+
+                AdultPinField(
+                    value = pin,
+                    onValueChange = { pin = it; errorMessage = null },
+                    label = "Create Private PIN (6–16 characters) *",
+                    supportingText = "Avoid simple sequences like 123456 or repeated digits.",
+                    testTag = "adult_reg_pin",
+                    toggleTestTag = "adult_reg_pin_toggle",
+                )
+
+                AdultPinField(
+                    value = confirmPin,
+                    onValueChange = { confirmPin = it; errorMessage = null },
+                    label = "Confirm Private PIN *",
+                    isError = confirmPin.isNotBlank() && confirmPin != pin,
+                    supportingText = if (confirmPin.isNotBlank() && confirmPin != pin) "PIN entries do not match." else null,
+                    testTag = "adult_reg_confirm_pin",
+                    toggleTestTag = "adult_reg_confirm_pin_toggle",
+                )
+
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { consentChecked = !consentChecked },
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(
+                            checked = consentChecked,
+                            onCheckedChange = { consentChecked = it; errorMessage = null },
+                            modifier = Modifier.testTag("adult_reg_consent_checkbox"),
+                        )
+                        Column(modifier = Modifier.padding(end = 8.dp)) {
+                            Text(
+                                text = "Privacy Notice & Explicit Consent",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = "I confirm I am at least 18 years old and agree that Adult Mode stores my encrypted profile locally in an isolated module. No raw ID, selfie, or DOB is stored.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+
+                if (!errorMessage.isNullOrBlank()) {
+                    Surface(
+                        color = AdultRoseContainer,
+                        contentColor = AdultRose,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = errorMessage.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(12.dp),
+                        )
+                    }
+                }
+
+                Button(
+                    onClick = {
+                        val draft = AdultRegistrationDraft(
+                            fullName = fullName,
+                            dateOfBirthIso = dobIso,
+                            fatherName = fatherName,
+                            pin = pin,
+                            confirmPin = confirmPin,
+                            privacyConsentAccepted = consentChecked,
+                        )
+                        security.registerProfileAndPin(draft)
+                            .onSuccess { outcome ->
+                                when (outcome) {
+                                    is AdultRegistrationOutcome.Activated -> {
+                                        onShowMessage("Adult Mode registered and unlocked.")
+                                        onActivated()
+                                    }
+                                    is AdultRegistrationOutcome.PendingExternalAssurance -> {
+                                        onShowMessage("Registration saved privately. External age assurance is required to enable access.")
+                                        onPendingAssurance()
+                                    }
+                                }
+                            }
+                            .onFailure { err ->
+                                errorMessage = err.message ?: "Unable to complete registration."
+                            }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp)
+                        .testTag("adult_reg_submit_button"),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Text("Save Registration & Continue", fontWeight = FontWeight.SemiBold)
+                }
+
+                Spacer(Modifier.height(12.dp))
+            }
+        }
+    }
+}
+
+@Composable
+internal fun AdultEligibilityScreen(
+    security: AdultModeSecurityManager,
+    onRetrySuccess: () -> Unit,
+    onEditRegistration: () -> Unit,
+    onDeleteAndReset: () -> Unit,
+    onClose: () -> Unit,
+) {
+    var eligibility by remember { mutableStateOf(security.evaluateEligibility()) }
+    var showResetConfirm by remember { mutableStateOf(false) }
+
+    val (badgeText, badgeColor, badgeBg, icon, title, reason) = when (val e = eligibility) {
+        is AdultEligibilityResult.VerifiedAdult -> Tuple6(
+            "VERIFIED ELIGIBLE",
+            AdultEmerald,
+            AdultEmeraldContainer,
+            Icons.Rounded.VerifiedUser,
+            "Age Assurance Verified",
+            "Verified via ${e.providerHost}. You can now unlock Adult Mode with your private PIN.",
+        )
+        is AdultEligibilityResult.PendingExternalVerification -> Tuple6(
+            "PENDING VERIFICATION",
+            AdultAmber,
+            AdultAmberContainer,
+            Icons.Rounded.Shield,
+            "External Age Assurance Required",
+            e.reason,
+        )
+        is AdultEligibilityResult.DeniedSupervised -> Tuple6(
+            "ACCESS BLOCKED",
+            AdultRose,
+            AdultRoseContainer,
+            Icons.Rounded.Block,
+            "Supervised or Restricted Account",
+            e.reason,
+        )
+        is AdultEligibilityResult.DeniedUnderage -> Tuple6(
+            "RESTRICTED 18+",
+            AdultRose,
+            AdultRoseContainer,
+            Icons.Rounded.Block,
+            "Eligibility Not Met",
+            e.reason,
+        )
+        is AdultEligibilityResult.DeniedUnavailable -> Tuple6(
+            "CHECK UNAVAILABLE",
+            AdultRose,
+            AdultRoseContainer,
+            Icons.Rounded.WarningAmber,
+            "Age Verification Unavailable",
+            e.reason,
+        )
+    }
+
+    Scaffold(
+        topBar = {
+            AdultTopBar(
+                title = "Age Assurance & Eligibility",
+                subtitle = "Fail-Closed Protection",
+                onBack = onClose,
+            )
+        }
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 18.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Column(
+                modifier = Modifier.widthIn(max = 560.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = badgeBg,
+                    modifier = Modifier.size(72.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(icon, contentDescription = title, tint = badgeColor, modifier = Modifier.size(36.dp))
+                    }
+                }
+
+                AdultBadgePill(label = badgeText, containerColor = badgeBg, contentColor = badgeColor)
+
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center,
+                )
+
+                Text(
+                    text = reason,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                )
+
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                    shape = RoundedCornerShape(16.dp),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text("Why Adult Mode remains locked", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = "• This build ships without a commercial third-party age-verification API key or server.\n• KazisTube refuses to treat a self-declared birthday, checkbox, or PIN as legal proof of age.\n• When a privacy-preserving provider is integrated (via AgeAssuranceProvider), verified adults can unlock immediately using their saved encrypted PIN.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+
+                Button(
+                    onClick = {
+                        eligibility = security.evaluateEligibility()
+                        if (eligibility is AdultEligibilityResult.VerifiedAdult) {
+                            onRetrySuccess()
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .testTag("adult_eligibility_retry_button"),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Recheck Eligibility Status")
+                }
+
+                OutlinedButton(
+                    onClick = onEditRegistration,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Text("Update Registration / PIN")
+                }
+
+                TextButton(
+                    onClick = { showResetConfirm = true },
+                    colors = ButtonDefaults.textButtonColors(contentColor = AdultRose),
+                    modifier = Modifier.testTag("adult_eligibility_reset_button"),
+                ) {
+                    Icon(Icons.Rounded.DeleteForever, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Remove Saved Registration & Wipe Data")
+                }
+            }
+        }
+    }
+
+    if (showResetConfirm) {
+        AdultConfirmDialog(
+            title = "Delete Saved Registration?",
+            message = "This permanently removes your pending Adult Mode profile, PIN hash, and any isolated data.",
+            confirmLabel = "Delete & Reset",
+            isDestructive = true,
+            onConfirm = {
+                showResetConfirm = false
+                onDeleteAndReset()
+            },
+            onDismiss = { showResetConfirm = false },
+        )
+    }
+}
+
+private data class Tuple6<A, B, C, D, E, F>(
+    val a: A, val b: B, val c: C, val d: D, val e: E, val f: F,
+)
+
+@Composable
+internal fun AdultPinLockScreen(
+    security: AdultModeSecurityManager,
+    onUnlocked: () -> Unit,
+    onResetAndWipe: () -> Unit,
+    onBack: () -> Unit,
+    onShowMessage: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    var pin by remember { mutableStateOf("") }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+    var lockoutSeconds by remember { mutableLongStateOf(security.getRemainingLockoutSeconds()) }
+    var showForgotDialog by remember { mutableStateOf(false) }
+
+    val isDisabledReenable = remember { security.isDisabledWithSavedAccount() }
+    val bioEnabled = remember { security.isBiometricSecondFactorEnabled() && !isDisabledReenable }
+    val canUseBiometric = remember(bioEnabled) {
+        if (!bioEnabled) return@remember false
+        val bm = BiometricManager.from(context)
+        bm.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.BIOMETRIC_WEAK) ==
+            BiometricManager.BIOMETRIC_SUCCESS
+    }
+
+    LaunchedEffect(lockoutSeconds) {
+        if (lockoutSeconds > 0L) {
+            delay(1000L)
+            lockoutSeconds = security.getRemainingLockoutSeconds()
+        }
+    }
+
+    val launchBiometric = {
+        val activity = context as? FragmentActivity
+        if (activity != null) {
+            val executor = ContextCompat.getMainExecutor(context)
+            val prompt = BiometricPrompt(
+                activity,
+                executor,
+                object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                        when (val auth = security.grantBiometricSession()) {
+                            is AdultAuthResult.Success -> onUnlocked()
+                            is AdultAuthResult.LockedOut -> {
+                                lockoutSeconds = auth.retryAfterSeconds
+                                errorMessage = auth.message
+                            }
+                            is AdultAuthResult.InvalidCredential -> errorMessage = auth.message
+                            is AdultAuthResult.Denied -> errorMessage = auth.message
+                            AdultAuthResult.NotConfigured -> errorMessage = "Adult Mode is not configured."
+                        }
+                    }
+
+                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                        if (errorCode != BiometricPrompt.ERROR_USER_CANCELED &&
+                            errorCode != BiometricPrompt.ERROR_NEGATIVE_BUTTON
+                        ) {
+                            onShowMessage(errString.toString())
+                        }
+                    }
+                },
+            )
+            val info = BiometricPrompt.PromptInfo.Builder()
+                .setTitle("Unlock Adult Mode")
+                .setSubtitle("Verify your identity to access isolated browsing")
+                .setNegativeButtonText("Use PIN")
+                .build()
+            prompt.authenticate(info)
+        }
+    }
+
+    Scaffold(
+        topBar = {
+            AdultTopBar(
+                title = if (isDisabledReenable) "Re-Enable Adult Mode" else "Adult Mode Locked",
+                subtitle = "Enter Private PIN",
+                onBack = onBack,
+            )
+        }
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Column(
+                modifier = Modifier.widthIn(max = 440.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = if (lockoutSeconds > 0L) AdultRoseContainer else MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier.size(72.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = if (lockoutSeconds > 0L) Icons.Rounded.Block else Icons.Rounded.Lock,
+                            contentDescription = "Locked",
+                            tint = if (lockoutSeconds > 0L) AdultRose else MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.size(34.dp),
+                        )
+                    }
+                }
+
+                Text(
+                    text = if (isDisabledReenable) "Adult Mode is Disabled" else "Enter Your Private PIN",
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center,
+                )
+                Text(
+                    text = if (isDisabledReenable) {
+                        "Your encrypted account was kept. Enter your PIN to re-enable (age assurance is still enforced)."
+                    } else {
+                        "All isolated tabs, bookmarks, history, and downloads stay hidden until unlocked."
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                )
+
+                if (lockoutSeconds > 0L) {
+                    Surface(
+                        color = AdultRoseContainer,
+                        contentColor = AdultRose,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, AdultRose.copy(alpha = 0.4f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "Locked out after repeated failed attempts. Try again in ${AdultModeSecurityManager.formatLockoutDuration(lockoutSeconds)}.",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(14.dp),
+                        )
+                    }
+                }
+
+                AdultPinField(
+                    value = pin,
+                    onValueChange = { pin = it; errorMessage = null },
+                    label = "Adult Mode PIN",
+                    isError = !errorMessage.isNullOrBlank(),
+                    testTag = "adult_lock_pin_input",
+                    toggleTestTag = "adult_lock_pin_toggle",
+                )
+
+                if (!errorMessage.isNullOrBlank() && lockoutSeconds == 0L) {
+                    Text(
+                        text = errorMessage.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AdultRose,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+
+                Button(
+                    onClick = {
+                        if (pin.isBlank()) {
+                            errorMessage = "Enter your PIN to unlock."
+                            return@Button
+                        }
+                        val result = if (isDisabledReenable) {
+                            security.reEnableWithPin(pin)
+                        } else {
+                            security.authenticate(pin)
+                        }
+                        pin = ""
+                        when (result) {
+                            is AdultAuthResult.Success -> onUnlocked()
+                            is AdultAuthResult.InvalidCredential -> errorMessage = result.message
+                            is AdultAuthResult.LockedOut -> {
+                                lockoutSeconds = result.retryAfterSeconds
+                                errorMessage = result.message
+                            }
+                            is AdultAuthResult.Denied -> errorMessage = result.message
+                            AdultAuthResult.NotConfigured -> errorMessage = "Adult Mode is not configured."
+                        }
+                    },
+                    enabled = lockoutSeconds == 0L,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp)
+                        .testTag("adult_unlock_button"),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Icon(Icons.Rounded.LockOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (isDisabledReenable) "Verify & Re-Enable" else "Unlock", fontWeight = FontWeight.SemiBold)
+                }
+
+                if (canUseBiometric && lockoutSeconds == 0L) {
+                    OutlinedButton(
+                        onClick = launchBiometric,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(50.dp)
+                            .testTag("adult_biometric_button"),
+                        shape = RoundedCornerShape(14.dp),
+                    ) {
+                        Icon(Icons.Rounded.Fingerprint, contentDescription = null, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Unlock with Biometrics")
+                    }
+                }
+
+                TextButton(
+                    onClick = { showForgotDialog = true },
+                    modifier = Modifier.testTag("adult_forgot_pin_button"),
+                ) {
+                    Text("Forgot PIN? Reset & Wipe Module")
+                }
+            }
+        }
+    }
+
+    if (showForgotDialog) {
+        AdultConfirmDialog(
+            title = "Reset Adult Mode & Wipe Data?",
+            message = "For privacy and security, there is no plain-text PIN recovery. Resetting permanently deletes your encrypted Adult Mode account, history, bookmarks, directory, downloads, and isolated WebView profile so you can start fresh.",
+            confirmLabel = "Reset & Wipe Everything",
+            isDestructive = true,
+            onConfirm = {
+                showForgotDialog = false
+                onResetAndWipe()
+            },
+            onDismiss = { showForgotDialog = false },
+        )
+    }
+}
