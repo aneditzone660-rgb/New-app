@@ -1,13 +1,16 @@
 package com.example.vault
 
+import android.app.RecoverableSecurityException
 import android.content.Context
 import android.content.Intent
+import android.content.IntentSender
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
@@ -57,6 +60,25 @@ data class VaultFileMeta(
     val mimeType: String,
     val extension: String,
 )
+
+sealed class OriginalDeleteResult {
+    data object Deleted : OriginalDeleteResult()
+    data class RequiresSystemConfirmation(val intentSender: IntentSender) : OriginalDeleteResult()
+    data class UnsupportedOrDenied(val reason: String) : OriginalDeleteResult()
+}
+
+data class MoveVerificationSummary(
+    val encryptedFileExists: Boolean,
+    val authTagVerified: Boolean,
+    val decryptVerified: Boolean,
+    val dbRecordVerified: Boolean,
+    val originalDeleted: Boolean,
+) {
+    val allEncryptionAndDbVerified: Boolean
+        get() = encryptedFileExists && authTagVerified && decryptVerified && dbRecordVerified
+    val fullyMoved: Boolean
+        get() = allEncryptionAndDbVerified && originalDeleted
+}
 
 /**
  * Cryptographic manager for KazisTube's Private Store / Secure Vault.
@@ -556,16 +578,129 @@ class VaultCryptoManager(private val context: Context) {
         }
 
     /**
-     * Attempts to delete a user-confirmed original document URI after verified encryption.
+     * Checks whether a source URI still exists / remains readable after a deletion attempt.
      */
-    suspend fun deleteOriginalDocument(sourceUri: Uri): Boolean = withContext(Dispatchers.IO) {
+    suspend fun doesOriginalUriStillExist(sourceUri: Uri): Boolean = withContext(Dispatchers.IO) {
+        if (sourceUri.scheme.equals("file", ignoreCase = true)) {
+            val path = sourceUri.path ?: return@withContext false
+            return@withContext File(path).exists()
+        }
+        val queryFound = runCatching {
+            context.contentResolver.query(
+                sourceUri,
+                arrayOf(OpenableColumns.DISPLAY_NAME),
+                null,
+                null,
+                null,
+            )?.use { cursor -> cursor.count > 0 }
+        }.getOrNull()
+        if (queryFound == false) return@withContext false
+        if (queryFound == true) return@withContext true
+
+        // Fallback probe via AssetFileDescriptor
         runCatching {
-            if (DocumentsContract.isDocumentUri(context, sourceUri)) {
-                DocumentsContract.deleteDocument(context.contentResolver, sourceUri)
-            } else {
-                DocumentFile.fromSingleUri(context, sourceUri)?.delete()
-                    ?: (context.contentResolver.delete(sourceUri, null, null) > 0)
+            context.contentResolver.openAssetFileDescriptor(sourceUri, "r")?.use { true } ?: false
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Attempts to delete a user-confirmed original document/media URI after verified encryption.
+     * Always re-verifies that the source no longer exists before returning [OriginalDeleteResult.Deleted].
+     * On Android 11+ (API 30+), MediaStore URIs that require user approval return
+     * [OriginalDeleteResult.RequiresSystemConfirmation] with the OS `IntentSender`.
+     */
+    suspend fun deleteOriginalDocumentWithResult(sourceUri: Uri): OriginalDeleteResult = withContext(Dispatchers.IO) {
+        try {
+            if (sourceUri.scheme.equals("file", ignoreCase = true)) {
+                val path = sourceUri.path
+                val file = if (path != null) File(path) else null
+                if (file == null || !file.exists()) return@withContext OriginalDeleteResult.Deleted
+                val deleted = file.delete()
+                return@withContext if (deleted && !file.exists()) {
+                    OriginalDeleteResult.Deleted
+                } else {
+                    OriginalDeleteResult.UnsupportedOrDenied("Could not delete the original file from storage.")
+                }
             }
+
+            if (isMediaStoreUri(sourceUri) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                // First try direct delete (succeeds if app owns the item)
+                val direct = runCatching { context.contentResolver.delete(sourceUri, null, null) }.getOrDefault(0)
+                if (direct > 0 && !doesOriginalUriStillExist(sourceUri)) {
+                    return@withContext OriginalDeleteResult.Deleted
+                }
+                val pi = MediaStore.createDeleteRequest(context.contentResolver, listOf(sourceUri))
+                return@withContext OriginalDeleteResult.RequiresSystemConfirmation(pi.intentSender)
+            }
+
+            val deleted = runCatching {
+                if (DocumentsContract.isDocumentUri(context, sourceUri)) {
+                    DocumentsContract.deleteDocument(context.contentResolver, sourceUri)
+                } else {
+                    DocumentFile.fromSingleUri(context, sourceUri)?.delete()
+                        ?: (context.contentResolver.delete(sourceUri, null, null) > 0)
+                }
+            }.getOrElse { err ->
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && err is RecoverableSecurityException) {
+                    return@withContext OriginalDeleteResult.RequiresSystemConfirmation(
+                        err.userAction.actionIntent.intentSender
+                    )
+                }
+                false
+            }
+
+            if (deleted && !doesOriginalUriStillExist(sourceUri)) {
+                OriginalDeleteResult.Deleted
+            } else {
+                OriginalDeleteResult.UnsupportedOrDenied(
+                    "Storage provider denied or does not support deleting this original file."
+                )
+            }
+        } catch (e: SecurityException) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && e is RecoverableSecurityException) {
+                OriginalDeleteResult.RequiresSystemConfirmation(e.userAction.actionIntent.intentSender)
+            } else {
+                OriginalDeleteResult.UnsupportedOrDenied("Permission denied to delete original file.")
+            }
+        } catch (_: Exception) {
+            OriginalDeleteResult.UnsupportedOrDenied("Storage provider does not support deleting this original file.")
+        }
+    }
+
+    /**
+     * Batch-safe MediaStore delete request helper for API 30+.
+     */
+    fun buildMediaStoreDeleteIntentSender(uris: List<Uri>): IntentSender? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        val mediaUris = uris.filter { isMediaStoreUri(it) }
+        if (mediaUris.isEmpty()) return null
+        return runCatching {
+            MediaStore.createDeleteRequest(context.contentResolver, mediaUris).intentSender
+        }.getOrNull()
+    }
+
+    fun isMediaStoreUri(uri: Uri): Boolean {
+        return uri.scheme.equals("content", ignoreCase = true) &&
+            uri.authority?.equals(MediaStore.AUTHORITY, ignoreCase = true) == true
+    }
+
+    /**
+     * Backward-compatible boolean helper used by existing callers/tests.
+     */
+    suspend fun deleteOriginalDocument(sourceUri: Uri): Boolean {
+        return deleteOriginalDocumentWithResult(sourceUri) is OriginalDeleteResult.Deleted
+    }
+
+    /**
+     * Re-verifies an already-encrypted vault file's full-EOF GCM authentication tag & decryptability.
+     */
+    suspend fun verifyDecryptionIntegrity(item: VaultItemEntity): Boolean = withContext(Dispatchers.IO) {
+        val encFile = safeVaultChild(vaultDir, item.encryptedFileName) ?: return@withContext false
+        if (!encFile.exists() || !encFile.isFile) return@withContext false
+        runCatching {
+            var count = 0L
+            decryptVaultFileToStream(encFile, item.ivBase64) { _, len -> count += len }
+            count == item.sizeBytes
         }.getOrDefault(false)
     }
 

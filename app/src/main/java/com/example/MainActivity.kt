@@ -417,6 +417,7 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
                                 onCancelImport = viewModel::cancelVaultImport,
                                 onDismissImportSummary = viewModel::dismissVaultImportSummary,
                                 onConfirmDeleteMoveOriginals = viewModel::confirmDeleteMoveOriginals,
+                                onSystemDeleteResult = viewModel::onSystemDeleteResult,
                                 onKeepMoveOriginals = viewModel::keepMoveOriginals,
                                 onExportUri = viewModel::exportVaultFile,
                                 onRenameItem = viewModel::renameVaultItem,

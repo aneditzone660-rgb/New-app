@@ -14,6 +14,8 @@ import java.io.File
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.Calendar
+import java.util.TimeZone
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -53,6 +55,25 @@ sealed class AdultAuthResult {
 data class AdultSecurityEvent(
     val timestampMs: Long,
     val eventCode: String,
+)
+
+data class AdultRegistrationDraft(
+    val fullName: String,
+    val dateOfBirthIso: String,
+    val fatherName: String,
+    val pin: String,
+    val confirmPin: String,
+)
+
+sealed class AdultRegistrationOutcome {
+    data class Activated(val sessionToken: String) : AdultRegistrationOutcome()
+    data class PendingExternalAssurance(val calculatedAge: Int, val reason: String) : AdultRegistrationOutcome()
+}
+
+data class AdultProfileSummary(
+    val fullName: String,
+    val fatherName: String,
+    val registeredPendingAssurance: Boolean,
 )
 
 /**
@@ -190,6 +211,9 @@ class AdultModeSecurityManager(
         val ageProviderHost: String = "",
         val ageVerifiedAtMs: Long = 0L,
         val ageExpiresAtMs: Long = 0L,
+        val fullName: String = "",
+        val fatherName: String = "",
+        val registeredPendingAssurance: Boolean = false,
         val events: List<AdultSecurityEvent> = emptyList(),
     )
 
@@ -202,6 +226,21 @@ class AdultModeSecurityManager(
     fun isConfigured(): Boolean {
         val state = readState() ?: return false
         return state.enabled && state.passwordHashB64.isNotBlank() && state.passwordSaltB64.isNotBlank()
+    }
+
+    fun isRegisteredPendingAssurance(): Boolean {
+        val state = readState() ?: return false
+        return state.registeredPendingAssurance && !state.enabled
+    }
+
+    fun getAuthenticatedProfileSummary(): AdultProfileSummary? {
+        if (!isSessionValid()) return null
+        val state = readState() ?: return null
+        return AdultProfileSummary(
+            fullName = state.fullName,
+            fatherName = state.fatherName,
+            registeredPendingAssurance = state.registeredPendingAssurance,
+        )
     }
 
     fun isBiometricSecondFactorEnabled(): Boolean = readState()?.biometricEnabled == true
@@ -311,6 +350,123 @@ class AdultModeSecurityManager(
             return "Combine letters and numbers, or use at least 10 characters."
         }
         return null
+    }
+
+    /**
+     * Validates a dedicated Adult Mode PIN (6–16 characters).
+     * Rejects repeated digits, common weak PINs, and ascending/descending runs.
+     */
+    fun validatePinStrength(pin: String): String? {
+        val clean = pin.trim()
+        if (clean.length < 6) {
+            return "Adult Mode PIN must be at least 6 characters or digits."
+        }
+        if (clean.length > 16) {
+            return "Adult Mode PIN must be 16 characters or fewer."
+        }
+        val commonPins = setOf(
+            "000000", "111111", "222222", "333333", "444444", "555555",
+            "666666", "777777", "888888", "999999", "123456", "654321",
+            "123123", "112233", "121212", "012345", "543210", "12345678", "87654321",
+        )
+        if (clean.lowercase() in commonPins) {
+            return "Choose a stronger PIN — common or sequential patterns are blocked."
+        }
+        if (clean.toSet().size < 3) {
+            return "Use at least 3 distinct digits or characters."
+        }
+        return null
+    }
+
+    /**
+     * Processes the Adult Mode registration form safely:
+     * 1. Checks Android supervision/parental-control restrictions first.
+     * 2. Calculates age strictly from Date of Birth (`YYYY-MM-DD`). Raw DOB is NEVER persisted.
+     * 3. Rejects under-18 or invalid DOB immediately and keeps Adult Mode disabled.
+     * 4. Validates strong PIN + exact confirmation and hashes with PBKDF2-HMAC-SHA256.
+     * 5. Keeps Adult Mode FAIL-CLOSED (`PendingExternalAssurance`) unless a verified external
+     *    age-assurance provider confirms eligibility (never accepts self-declared DOB/name/father's name as proof).
+     */
+    fun registerProfileAndPin(draft: AdultRegistrationDraft): Result<AdultRegistrationOutcome> {
+        val supervision = DeviceSupervisionChecker.check(context)
+        if (supervision != null) {
+            appendEvent("SUPERVISION_DENIED")
+            return Result.failure(SecurityException(supervision))
+        }
+        val age = calculateAgeYears(draft.dateOfBirthIso.trim(), clock())
+            ?: return Result.failure(IllegalArgumentException("Enter a valid Date of Birth in YYYY-MM-DD format."))
+        if (age < MINIMUM_AGE_YEARS) {
+            appendEvent("UNDERAGE_REJECTED")
+            return Result.failure(SecurityException("Access denied: You must be at least 18 years old to register for Adult Mode."))
+        }
+        val pinErr = validatePinStrength(draft.pin)
+        if (pinErr != null) {
+            return Result.failure(IllegalArgumentException(pinErr))
+        }
+        if (draft.pin != draft.confirmPin) {
+            return Result.failure(IllegalArgumentException("Adult Mode PIN and confirmation do not match."))
+        }
+
+        val current = readState() ?: PersistedState()
+        val eligibility = evaluateEligibility(current)
+        if (eligibility is AdultEligibilityResult.DeniedSupervised) {
+            appendEvent("SUPERVISION_DENIED")
+            return Result.failure(SecurityException(eligibility.reason))
+        }
+        if (eligibility is AdultEligibilityResult.DeniedUnderage) {
+            appendEvent("UNDERAGE_REJECTED")
+            return Result.failure(SecurityException(eligibility.reason))
+        }
+
+        val salt = ByteArray(32).also { secureRandom.nextBytes(it) }
+        val hash = hashCredential(draft.pin.toCharArray(), salt, DEFAULT_PBKDF2_ITERATIONS)
+        val cleanName = draft.fullName.trim().take(80)
+        val cleanFatherName = draft.fatherName.trim().take(80)
+
+        return if (eligibility is AdultEligibilityResult.VerifiedAdult) {
+            val updated = current.copy(
+                enabled = true,
+                passwordSaltB64 = Base64.encodeToString(salt, Base64.NO_WRAP),
+                passwordHashB64 = Base64.encodeToString(hash, Base64.NO_WRAP),
+                pbkdf2Iterations = DEFAULT_PBKDF2_ITERATIONS,
+                failedAttempts = 0,
+                lockoutUntilMs = 0L,
+                fullName = cleanName,
+                fatherName = cleanFatherName,
+                registeredPendingAssurance = false,
+            )
+            val writeRes = writeState(updated)
+            if (writeRes.isFailure) {
+                return Result.failure(writeRes.exceptionOrNull() ?: IllegalStateException("Keystore error"))
+            }
+            appendEvent("MODULE_ENABLED")
+            val token = startFreshSession(updated.sessionTimeoutSec)
+            Result.success(AdultRegistrationOutcome.Activated(token))
+        } else {
+            // Fail-closed: save hashed PIN & optional profile metadata encrypted, but keep module DISABLED
+            val reason = when (eligibility) {
+                is AdultEligibilityResult.PendingExternalVerification -> eligibility.reason
+                is AdultEligibilityResult.DeniedUnavailable -> eligibility.reason
+                else -> "External privacy-preserving age verification is required before activation."
+            }
+            val pendingState = current.copy(
+                enabled = false,
+                passwordSaltB64 = Base64.encodeToString(salt, Base64.NO_WRAP),
+                passwordHashB64 = Base64.encodeToString(hash, Base64.NO_WRAP),
+                pbkdf2Iterations = DEFAULT_PBKDF2_ITERATIONS,
+                failedAttempts = 0,
+                lockoutUntilMs = 0L,
+                fullName = cleanName,
+                fatherName = cleanFatherName,
+                registeredPendingAssurance = true,
+            )
+            val writeRes = writeState(pendingState)
+            if (writeRes.isFailure) {
+                return Result.failure(writeRes.exceptionOrNull() ?: IllegalStateException("Keystore error"))
+            }
+            appendEvent("REGISTRATION_PENDING_ASSURANCE")
+            Result.success(AdultRegistrationOutcome.PendingExternalAssurance(age, reason))
+        }
     }
 
     /**
@@ -639,6 +795,9 @@ class AdultModeSecurityManager(
                 ageProviderHost = o.optString("ageHost", ""),
                 ageVerifiedAtMs = o.optLong("ageAt", 0L),
                 ageExpiresAtMs = o.optLong("ageExp", 0L),
+                fullName = o.optString("fullName", ""),
+                fatherName = o.optString("fatherName", ""),
+                registeredPendingAssurance = o.optBoolean("regPending", false),
                 events = events,
             )
         } catch (_: KeyPermanentlyInvalidatedException) {
@@ -674,6 +833,9 @@ class AdultModeSecurityManager(
                 put("ageHost", state.ageProviderHost)
                 put("ageAt", state.ageVerifiedAtMs)
                 put("ageExp", state.ageExpiresAtMs)
+                put("fullName", state.fullName)
+                put("fatherName", state.fatherName)
+                put("regPending", state.registeredPendingAssurance)
                 put("events", eventsArr)
             }.toString()
             val encrypted = encryptBytes(json.toByteArray(Charsets.UTF_8))
@@ -746,12 +908,52 @@ class AdultModeSecurityManager(
 
     companion object {
         const val KEYSTORE_ALIAS = "kazistube_adult_mode_key_v1"
+        const val MINIMUM_AGE_YEARS = 18
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"
         const val DEFAULT_PBKDF2_ITERATIONS = 210_000
         const val DEFAULT_TIMEOUT_SEC = 120
         const val MAX_TIMEOUT_SEC = 300
         private const val MAX_EVENT_LOG = 50
+
+        /**
+         * Accurately calculates age in completed years from an ISO `YYYY-MM-DD` date string.
+         * Returns `null` if format is invalid, calendar day doesn't exist (e.g. Feb 30), or date is in the future.
+         */
+        fun calculateAgeYears(dobIso: String, nowMs: Long = System.currentTimeMillis()): Int? {
+            val match = Regex("^(\\d{4})-(\\d{2})-(\\d{2})$").matchEntire(dobIso.trim()) ?: return null
+            val year = match.groupValues[1].toIntOrNull() ?: return null
+            val month = match.groupValues[2].toIntOrNull() ?: return null
+            val day = match.groupValues[3].toIntOrNull() ?: return null
+            if (year < 1900 || month !in 1..12 || day !in 1..31) return null
+
+            val dobCal = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
+                isLenient = false
+                clear()
+                set(year, month - 1, day)
+            }
+            val validDob = runCatching {
+                dobCal.get(Calendar.YEAR) == year &&
+                    dobCal.get(Calendar.MONTH) == month - 1 &&
+                    dobCal.get(Calendar.DAY_OF_MONTH) == day
+            }.getOrDefault(false)
+            if (!validDob) return null
+
+            val nowCal = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
+                timeInMillis = nowMs
+            }
+            if (dobCal.after(nowCal)) return null
+
+            var age = nowCal.get(Calendar.YEAR) - dobCal.get(Calendar.YEAR)
+            val nowMonth = nowCal.get(Calendar.MONTH)
+            val dobMonth = dobCal.get(Calendar.MONTH)
+            if (nowMonth < dobMonth ||
+                (nowMonth == dobMonth && nowCal.get(Calendar.DAY_OF_MONTH) < dobCal.get(Calendar.DAY_OF_MONTH))
+            ) {
+                age--
+            }
+            return age.takeIf { it >= 0 }
+        }
 
         fun computeLockoutDelayMs(failedAttempts: Int): Long = when {
             failedAttempts >= 10 -> 60 * 60 * 1000L // 60 minutes

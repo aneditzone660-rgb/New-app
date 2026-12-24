@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import android.app.Activity
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.pdf.PdfRenderer
@@ -7,6 +8,7 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
@@ -131,6 +133,7 @@ fun PrivateStoreScreen(
     onCancelImport: () -> Unit,
     onDismissImportSummary: () -> Unit,
     onConfirmDeleteMoveOriginals: () -> Unit,
+    onSystemDeleteResult: (Boolean) -> Unit = {},
     onKeepMoveOriginals: () -> Unit,
     onExportUri: (VaultItemEntity, Uri) -> Unit,
     onRenameItem: (Long, String) -> Unit,
@@ -195,6 +198,21 @@ fun PrivateStoreScreen(
         }
     }
 
+    val systemDeleteLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult(),
+    ) { result ->
+        onSystemDeleteResult(result.resultCode == Activity.RESULT_OK)
+    }
+
+    LaunchedEffect(importState.pendingSystemDeleteSender) {
+        val sender = importState.pendingSystemDeleteSender ?: return@LaunchedEffect
+        runCatching {
+            systemDeleteLauncher.launch(IntentSenderRequest.Builder(sender).build())
+        }.onFailure {
+            onSystemDeleteResult(false)
+        }
+    }
+
     val exportPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("*/*"),
     ) { destUri ->
@@ -223,12 +241,72 @@ fun PrivateStoreScreen(
     if (previewItem != null && previewDecryptedFile != null) {
         val currentItem = previewItem!!
         val file = previewDecryptedFile!!
+        val isPlayableMedia = currentItem.categoryEnum == VaultCategory.VIDEO || currentItem.categoryEnum == VaultCategory.AUDIO
         val closePreview = {
             runCatching { file.delete() }
             vaultCrypto.wipeTempViewCache()
             previewItem = null
             previewDecryptedFile = null
         }
+
+        if (isPlayableMedia) {
+            // Reuse unified Media3/ExoPlayer KazisMediaPlayerScreen with full controls & no title/filename in header
+            val mediaQueue = remember(items, currentItem.categoryEnum) {
+                items.filter { it.categoryEnum == currentItem.categoryEnum }
+            }
+            val queueIdx = mediaQueue.indexOfFirst { it.id == currentItem.id }
+            val hasPrev = queueIdx > 0
+            val hasNext = queueIdx >= 0 && queueIdx < mediaQueue.lastIndex
+
+            fun switchToQueueItem(target: VaultItemEntity) {
+                onUserActivity()
+                scope.launch {
+                    val oldFile = file
+                    vaultCrypto.decryptToTempPreview(target)
+                        .onSuccess { decrypted ->
+                            previewItem = target
+                            previewDecryptedFile = decrypted
+                            runCatching { oldFile.delete() }
+                        }
+                        .onFailure { onShowMessage(it.message ?: "Could not decrypt file") }
+                }
+            }
+
+            DisposableEffect(file) {
+                onDispose {
+                    runCatching { file.delete() }
+                    vaultCrypto.wipeTempViewCache()
+                }
+            }
+
+            KazisMediaPlayerScreen(
+                request = PlayerLaunchRequest(
+                    title = "", // Never display private filename in player header
+                    uri = Uri.fromFile(file).toString(),
+                    mimeType = currentItem.mimeType,
+                    isLocalFile = true,
+                    isAudioOnly = currentItem.categoryEnum == VaultCategory.AUDIO,
+                    downloadOptionAvailable = false,
+                    sourceLabel = "Private Store",
+                ),
+                onClose = closePreview,
+                onDelete = {
+                    closePreview()
+                    deleteTarget = currentItem
+                },
+                canSkipPrevious = hasPrev,
+                canSkipNext = hasNext,
+                onSkipPrevious = if (hasPrev) {
+                    { switchToQueueItem(mediaQueue[queueIdx - 1]) }
+                } else null,
+                onSkipNext = if (hasNext) {
+                    { switchToQueueItem(mediaQueue[queueIdx + 1]) }
+                } else null,
+                allowExternalOpenFallback = false,
+            )
+            return
+        }
+
         BackHandler(onBack = closePreview)
         DisposableEffect(file) {
             onDispose {
@@ -239,7 +317,6 @@ fun PrivateStoreScreen(
         Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
             when (currentItem.categoryEnum) {
                 VaultCategory.PHOTO -> ZoomableImageView(uri = file, contentDescription = currentItem.displayName)
-                VaultCategory.VIDEO, VaultCategory.AUDIO -> InlineVideoPlayer(uri = Uri.fromFile(file), modifier = Modifier.fillMaxSize())
                 else -> {
                     if (currentItem.originalExtension.equals("pdf", ignoreCase = true) ||
                         currentItem.mimeType.equals("application/pdf", ignoreCase = true)
@@ -275,19 +352,14 @@ fun PrivateStoreScreen(
                 IconButton(onClick = closePreview) {
                     Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Close preview", tint = Color.White)
                 }
-                if (currentItem.categoryEnum == VaultCategory.VIDEO || currentItem.categoryEnum == VaultCategory.AUDIO) {
-                    // Respect explicit requirement: never show filename/title in video player header
-                    Spacer(Modifier.weight(1f))
-                } else {
-                    Text(
-                        text = currentItem.displayName,
-                        style = MaterialTheme.typography.titleSmall,
-                        color = Color.White,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
+                Text(
+                    text = currentItem.displayName,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
                 KazisBadgePill(text = "AES-GCM", containerColor = EmeraldContainer, contentColor = EmeraldSuccess)
                 Spacer(Modifier.width(8.dp))
             }

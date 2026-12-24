@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.media.AudioManager
 import android.net.Uri
+import android.provider.Settings
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
@@ -55,6 +56,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.RepeatOne
 import androidx.compose.material.icons.rounded.Replay10
+import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
@@ -125,10 +127,47 @@ data class PlayerLaunchRequest(
 private val SPEED_OPTIONS = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
 
 /**
+ * Pure math helpers for player gestures and seeking (unit-tested without Android UI).
+ */
+internal object PlayerGestureMath {
+    const val MIN_BRIGHTNESS = 0.05f
+    const val MAX_BRIGHTNESS = 1.0f
+
+    fun adjustBrightness(current: Float, verticalDeltaPx: Float, containerHeightPx: Float): Float {
+        val height = containerHeightPx.coerceAtLeast(400f)
+        val delta = -verticalDeltaPx / height * 1.4f
+        return (current + delta).coerceIn(MIN_BRIGHTNESS, MAX_BRIGHTNESS)
+    }
+
+    fun adjustVolume(current: Float, verticalDeltaPx: Float, containerHeightPx: Float): Float {
+        val height = containerHeightPx.coerceAtLeast(400f)
+        val delta = -verticalDeltaPx / height * 1.4f
+        return (current + delta).coerceIn(0f, 1f)
+    }
+
+    fun volumeFractionToStep(fraction: Float, maxVolume: Int): Int {
+        val safeMax = maxVolume.coerceAtLeast(1)
+        return (fraction.coerceIn(0f, 1f) * safeMax).toInt().coerceIn(0, safeMax)
+    }
+
+    fun clampSeek(currentMs: Long, deltaMs: Long, durationMs: Long): Long {
+        return (currentMs + deltaMs).coerceIn(0L, durationMs.coerceAtLeast(0L))
+    }
+
+    fun nextToggleMute(isMuted: Boolean, currentVolume: Float, lastNonZeroVolume: Float): Float {
+        return if (isMuted || currentVolume <= 0f) {
+            lastNonZeroVolume.coerceIn(0.2f, 1f)
+        } else {
+            0f
+        }
+    }
+}
+
+/**
  * Unified KazisTube internal media player powered by AndroidX Media3 ExoPlayer.
  * Supports progressive MP4/WebM/MKV/audio, HLS (.m3u8), MPEG-DASH (.mpd), MediaStore/SAF
  * content URIs, and local files. Includes:
- * - Clean header with NO video title/filename (back, favorite, info, share, delete / download, fullscreen, lock)
+ * - Clean header with NO video title/filename (back, favorite, info, share, delete / download, rotate, lock)
  * - Previous / Next queue navigation & end-of-video auto-advance
  * - Play/Pause, 10s rewind/forward (buttons + double-tap), seek bar, duration, speed, repeat/loop
  * - Window brightness & media volume vertical swipe gestures + quick sliders + mute/unmute
@@ -149,6 +188,7 @@ fun KazisMediaPlayerScreen(
     canSkipNext: Boolean = false,
     onSkipPrevious: (() -> Unit)? = null,
     onSkipNext: (() -> Unit)? = null,
+    allowExternalOpenFallback: Boolean = true,
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
@@ -187,8 +227,16 @@ fun KazisMediaPlayerScreen(
     var isMuted by remember { mutableStateOf(volumeFraction == 0f) }
 
     var brightnessFraction by remember {
-        val current = activity?.window?.attributes?.screenBrightness ?: -1f
-        mutableFloatStateOf(if (current >= 0f) current else 0.5f)
+        val winBrightness = activity?.window?.attributes?.screenBrightness ?: -1f
+        val initial = if (winBrightness >= 0f) {
+            winBrightness.coerceIn(PlayerGestureMath.MIN_BRIGHTNESS, PlayerGestureMath.MAX_BRIGHTNESS)
+        } else {
+            val sys = runCatching {
+                Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS) / 255f
+            }.getOrDefault(0.5f)
+            sys.coerceIn(PlayerGestureMath.MIN_BRIGHTNESS, PlayerGestureMath.MAX_BRIGHTNESS)
+        }
+        mutableFloatStateOf(initial)
     }
     var activeHudLabel by remember { mutableStateOf<String?>(null) }
     var activeHudValue by remember { mutableFloatStateOf(0f) }
@@ -304,7 +352,7 @@ fun KazisMediaPlayerScreen(
     }
 
     fun applyWindowBrightness(fraction: Float) {
-        val clamped = fraction.coerceIn(0.05f, 1f)
+        val clamped = fraction.coerceIn(PlayerGestureMath.MIN_BRIGHTNESS, PlayerGestureMath.MAX_BRIGHTNESS)
         brightnessFraction = clamped
         activity?.window?.let { win ->
             val lp = win.attributes
@@ -326,7 +374,7 @@ fun KazisMediaPlayerScreen(
         } else {
             isMuted = true
         }
-        val targetStep = (clamped * maxVolume).toInt().coerceIn(0, maxVolume)
+        val targetStep = PlayerGestureMath.volumeFractionToStep(clamped, maxVolume)
         audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetStep, 0)
         exoPlayer.volume = if (clamped == 0f) 0f else 1f
         activeHudIcon = 2
@@ -336,16 +384,13 @@ fun KazisMediaPlayerScreen(
     }
 
     fun toggleMute() {
-        if (isMuted || volumeFraction == 0f) {
-            applyMediaVolume(lastNonZeroVolume.coerceAtLeast(0.5f))
-        } else {
-            lastNonZeroVolume = volumeFraction.coerceAtLeast(0.2f)
-            applyMediaVolume(0f)
-        }
+        val next = PlayerGestureMath.nextToggleMute(isMuted, volumeFraction, lastNonZeroVolume)
+        if (next == 0f && volumeFraction > 0f) lastNonZeroVolume = volumeFraction.coerceAtLeast(0.2f)
+        applyMediaVolume(next)
     }
 
     fun seekBy(deltaMs: Long) {
-        val target = (exoPlayer.currentPosition + deltaMs).coerceIn(0L, durationMs.coerceAtLeast(0L))
+        val target = PlayerGestureMath.clampSeek(exoPlayer.currentPosition, deltaMs, durationMs)
         exoPlayer.seekTo(target)
         positionMs = target
         activeHudIcon = 3
@@ -354,10 +399,25 @@ fun KazisMediaPlayerScreen(
         lastInteractionMs = System.currentTimeMillis()
     }
 
-    fun toggleFullscreenOrientation() {
-        isLandscape = !isLandscape
-        activity?.requestedOrientation = if (isLandscape) {
+    fun setFullscreenLandscape(enterLandscape: Boolean) {
+        isLandscape = enterLandscape
+        activity?.requestedOrientation = if (enterLandscape) {
             ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            originalOrientation
+        }
+        lastInteractionMs = System.currentTimeMillis()
+    }
+
+    fun toggleFullscreenOrientation() {
+        setFullscreenLandscape(!isLandscape)
+    }
+
+    fun toggleManualPortraitLandscape() {
+        val enterLandscape = !isLandscape
+        isLandscape = enterLandscape
+        activity?.requestedOrientation = if (enterLandscape) {
+            ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
         } else {
             ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         }
@@ -366,7 +426,7 @@ fun KazisMediaPlayerScreen(
 
     BackHandler {
         if (isLandscape) {
-            toggleFullscreenOrientation()
+            setFullscreenLandscape(false)
         } else {
             onClose()
         }
@@ -393,11 +453,14 @@ fun KazisMediaPlayerScreen(
                 if (isLocked) return@pointerInput
                 detectVerticalDragGestures { change, dragAmount ->
                     val isLeftSide = change.position.x < size.width / 2f
-                    val delta = -dragAmount / size.height.coerceAtLeast(400).toFloat() * 1.4f
                     if (isLeftSide) {
-                        applyWindowBrightness(brightnessFraction + delta)
+                        applyWindowBrightness(
+                            PlayerGestureMath.adjustBrightness(brightnessFraction, dragAmount, size.height.toFloat())
+                        )
                     } else {
-                        applyMediaVolume(volumeFraction + delta)
+                        applyMediaVolume(
+                            PlayerGestureMath.adjustVolume(volumeFraction, dragAmount, size.height.toFloat())
+                        )
                     }
                 }
             },
@@ -494,16 +557,18 @@ fun KazisMediaPlayerScreen(
                             Spacer(Modifier.width(6.dp))
                             Text("Retry")
                         }
-                        OutlinedButton(onClick = {
-                            val intent = Intent(Intent.ACTION_VIEW).apply {
-                                setDataAndType(Uri.parse(request.uri), request.mimeType.ifBlank { "video/*" })
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        if (allowExternalOpenFallback) {
+                            OutlinedButton(onClick = {
+                                val intent = Intent(Intent.ACTION_VIEW).apply {
+                                    setDataAndType(Uri.parse(request.uri), request.mimeType.ifBlank { "video/*" })
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                runCatching { context.startActivity(intent) }
+                            }) {
+                                Icon(Icons.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("External App")
                             }
-                            runCatching { context.startActivity(intent) }
-                        }) {
-                            Icon(Icons.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("External App")
                         }
                     }
                     Spacer(Modifier.height(12.dp))
@@ -589,6 +654,16 @@ fun KazisMediaPlayerScreen(
                             ) {
                                 Icon(Icons.Rounded.Download, contentDescription = "Download video", tint = Color.White)
                             }
+                        }
+                        IconButton(
+                            onClick = { toggleManualPortraitLandscape() },
+                            modifier = Modifier.testTag("player_rotate_button"),
+                        ) {
+                            Icon(
+                                Icons.Rounded.ScreenRotation,
+                                contentDescription = if (isLandscape) "Rotate to portrait" else "Rotate to landscape",
+                                tint = Color.White,
+                            )
                         }
                     } else {
                         Spacer(Modifier.weight(1f))

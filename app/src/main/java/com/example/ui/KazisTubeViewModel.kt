@@ -102,6 +102,8 @@ data class VaultImportState(
     val lastError: String? = null,
     val finishedSummary: String? = null,
     val pendingDeleteUris: List<Uri> = emptyList(),
+    val pendingSystemDeleteSender: android.content.IntentSender? = null,
+    val pendingSystemDeleteUris: List<Uri> = emptyList(),
 )
 
 class KazisTubeViewModel(application: Application) : AndroidViewModel(application) {
@@ -1219,20 +1221,94 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             var deleted = 0
             var kept = 0
-            uris.forEach { uri ->
-                if (vaultCrypto.deleteOriginalDocument(uri)) deleted++ else kept++
+            val needsSystemUris = mutableListOf<Uri>()
+            var fallbackSender: android.content.IntentSender? = null
+            val alreadyDeletedUris = mutableListOf<Uri>()
+
+            for (uri in uris) {
+                when (val result = vaultCrypto.deleteOriginalDocumentWithResult(uri)) {
+                    com.example.vault.OriginalDeleteResult.Deleted -> {
+                        deleted++
+                        alreadyDeletedUris.add(uri)
+                    }
+                    is com.example.vault.OriginalDeleteResult.RequiresSystemConfirmation -> {
+                        needsSystemUris.add(uri)
+                        if (fallbackSender == null) fallbackSender = result.intentSender
+                    }
+                    is com.example.vault.OriginalDeleteResult.UnsupportedOrDenied -> {
+                        kept++
+                    }
+                }
             }
+
+            if (deleted > 0) {
+                _galleryRefreshKey.update { it + 1 }
+            }
+
+            if (needsSystemUris.isNotEmpty()) {
+                val batchSender = vaultCrypto.buildMediaStoreDeleteIntentSender(needsSystemUris) ?: fallbackSender
+                if (batchSender != null) {
+                    suppressAutoLockForPicker = true
+                    _vaultImportState.update {
+                        it.copy(
+                            pendingSystemDeleteSender = batchSender,
+                            pendingSystemDeleteUris = needsSystemUris.toList(),
+                        )
+                    }
+                    if (deleted > 0) {
+                        emitMessage("Deleted $deleted original(s). Confirm remaining ${needsSystemUris.size} removal(s) in system prompt.")
+                    }
+                    return@launch
+                } else {
+                    kept += needsSystemUris.size
+                }
+            }
+
             val msg = when {
-                kept == 0 -> "Removed $deleted original file(s) after verified encryption."
-                deleted == 0 -> "Original file(s) could not be deleted automatically by this provider. Encrypted copies remain safe in Private Store."
-                else -> "Removed $deleted original(s); $kept could not be deleted by provider."
+                kept == 0 -> "Moved $deleted file(s). Originals verified removed from source storage."
+                deleted == 0 -> "Original file(s) could NOT be deleted by this storage provider — kept as encrypted COPY in Private Store."
+                else -> "Moved $deleted file(s); $kept original(s) still exist (provider denied/unsupported) and remain as encrypted copies."
             }
+            _vaultImportState.update { it.copy(finishedSummary = msg) }
+            emitMessage(msg)
+        }
+    }
+
+    fun onSystemDeleteResult(approved: Boolean) {
+        suppressAutoLockForPicker = false
+        recordVaultActivity()
+        val pendingUris = _vaultImportState.value.pendingSystemDeleteUris
+        _vaultImportState.update {
+            it.copy(pendingSystemDeleteSender = null, pendingSystemDeleteUris = emptyList())
+        }
+        if (pendingUris.isEmpty()) return
+        viewModelScope.launch {
+            var verifiedDeleted = 0
+            var stillExists = 0
+            for (uri in pendingUris) {
+                val exists = vaultCrypto.doesOriginalUriStillExist(uri)
+                if (!exists) verifiedDeleted++ else stillExists++
+            }
+            _galleryRefreshKey.update { it + 1 }
+            val msg = when {
+                stillExists == 0 -> "Moved $verifiedDeleted file(s). Originals verified removed from Gallery."
+                !approved -> "Removal cancelled. $stillExists original(s) still exist — kept as encrypted copies in Private Store."
+                verifiedDeleted == 0 -> "Could not verify deletion of $stillExists original(s). Kept as encrypted copies in Private Store."
+                else -> "Moved $verifiedDeleted file(s); $stillExists original(s) still exist and remain as encrypted copies."
+            }
+            _vaultImportState.update { it.copy(finishedSummary = msg) }
             emitMessage(msg)
         }
     }
 
     fun keepMoveOriginals() {
-        _vaultImportState.update { it.copy(pendingDeleteUris = emptyList()) }
+        _vaultImportState.update {
+            it.copy(
+                pendingDeleteUris = emptyList(),
+                pendingSystemDeleteSender = null,
+                pendingSystemDeleteUris = emptyList(),
+            )
+        }
         emitMessage("Original file(s) kept. Encrypted copies saved in Private Store.")
     }
 

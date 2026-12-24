@@ -22,6 +22,20 @@ data class AdultHistoryEntry(
     val visitedAtMs: Long = System.currentTimeMillis(),
 )
 
+data class AdultBookmarkEntry(
+    val id: String = UUID.randomUUID().toString(),
+    val title: String,
+    val url: String,
+    val category: String = "General",
+    val addedAtMs: Long = System.currentTimeMillis(),
+)
+
+data class AdultIsolatedDownloadEntry(
+    val fileName: String,
+    val sizeBytes: Long,
+    val modifiedAtMs: Long,
+)
+
 /**
  * Fully isolated, AES-256-GCM encrypted local store for Adult Mode.
  *
@@ -41,6 +55,7 @@ class AdultIsolatedStore(
     val isolatedTempDir: File get() = ensureSubDir(File(rootDir, "temp"))
 
     private val directoryFile: File get() = safeChild("directory.enc")
+    private val bookmarksFile: File get() = safeChild("bookmarks.enc")
     private val historyFile: File get() = safeChild("history.enc")
 
     private fun ensureSubDir(dir: File): File {
@@ -123,6 +138,80 @@ class AdultIsolatedStore(
         }
     }
 
+    fun getBookmarks(): List<AdultBookmarkEntry> {
+        if (!security.isSessionValid()) return emptyList()
+        return readEncryptedJsonArray(bookmarksFile).mapNotNull { obj ->
+            val url = obj.optString("url")
+            if (!isSafeDirectoryUrl(url)) return@mapNotNull null
+            AdultBookmarkEntry(
+                id = obj.optString("id", UUID.randomUUID().toString()),
+                title = obj.optString("title", url),
+                url = url,
+                category = obj.optString("category", "General"),
+                addedAtMs = obj.optLong("addedAt", 0L),
+            )
+        }.sortedByDescending { it.addedAtMs }
+    }
+
+    fun toggleBookmark(title: String, rawUrl: String, category: String = "General"): Result<Boolean> {
+        if (!security.isSessionValid()) return Result.failure(SecurityException("Authentication required."))
+        val normalized = normalizeHttpsUrl(rawUrl)
+            ?: return Result.failure(IllegalArgumentException("Only safe public HTTPS URLs can be bookmarked."))
+        if (isBlockedUnsafeHost(normalized)) {
+            return Result.failure(SecurityException("This website was blocked by safety checks."))
+        }
+        val current = getBookmarks()
+        val existing = current.find { it.url.equals(normalized, ignoreCase = true) }
+        return if (existing != null) {
+            writeBookmarks(current.filterNot { it.id == existing.id }).map { false }
+        } else {
+            val cleanTitle = title.trim().ifBlank { runCatching { URI(normalized).host.orEmpty() }.getOrDefault(normalized) }.take(80)
+            val entry = AdultBookmarkEntry(title = cleanTitle, url = normalized, category = category.trim().ifBlank { "General" }.take(32))
+            writeBookmarks(listOf(entry) + current).map { true }
+        }
+    }
+
+    fun removeBookmark(id: String): Result<Unit> {
+        if (!security.isSessionValid()) return Result.failure(SecurityException("Authentication required."))
+        return writeBookmarks(getBookmarks().filterNot { it.id == id })
+    }
+
+    fun getIsolatedDownloads(): List<AdultIsolatedDownloadEntry> {
+        if (!security.isSessionValid()) return emptyList()
+        return isolatedDownloadsDir.listFiles()
+            ?.filter { it.isFile && it.name != ".nomedia" }
+            ?.sortedByDescending { it.lastModified() }
+            ?.map { AdultIsolatedDownloadEntry(it.name, it.length(), it.lastModified()) }
+            .orEmpty()
+    }
+
+    fun deleteIsolatedDownload(fileName: String): Result<Unit> {
+        if (!security.isSessionValid()) return Result.failure(SecurityException("Authentication required."))
+        val safeName = File(fileName).name
+        if (safeName.isBlank() || safeName == ".nomedia") {
+            return Result.failure(IllegalArgumentException("Invalid file name."))
+        }
+        val base = isolatedDownloadsDir.canonicalFile
+        val target = File(base, safeName).canonicalFile
+        if (!target.path.startsWith(base.path + File.separator)) {
+            return Result.failure(SecurityException("Invalid isolated download path."))
+        }
+        return runCatching {
+            if (target.exists()) target.delete()
+            Unit
+        }
+    }
+
+    fun clearIsolatedDownloads(): Result<Unit> {
+        if (!security.isSessionValid()) return Result.failure(SecurityException("Authentication required."))
+        return runCatching {
+            isolatedDownloadsDir.listFiles()?.forEach { child ->
+                if (child.name != ".nomedia") child.deleteRecursively()
+            }
+            Unit
+        }
+    }
+
     fun clearTempAndCache() {
         runCatching {
             listOf(isolatedCacheDir, isolatedTempDir).forEach { dir ->
@@ -171,6 +260,22 @@ class AdultIsolatedStore(
         return writeEncryptedJsonArray(historyFile, arr)
     }
 
+    private fun writeBookmarks(items: List<AdultBookmarkEntry>): Result<Unit> {
+        val arr = JSONArray().apply {
+            items.forEach {
+                put(
+                    JSONObject()
+                        .put("id", it.id)
+                        .put("title", it.title)
+                        .put("url", it.url)
+                        .put("category", it.category)
+                        .put("addedAt", it.addedAtMs)
+                )
+            }
+        }
+        return writeEncryptedJsonArray(bookmarksFile, arr)
+    }
+
     private fun readEncryptedJsonArray(file: File): List<JSONObject> {
         if (!file.exists() || file.length() == 0L) return emptyList()
         return runCatching {
@@ -192,9 +297,22 @@ class AdultIsolatedStore(
     }
 
     companion object {
+        val CATEGORIES = listOf("General", "Wellness", "Education", "Streaming", "Forums", "Custom")
+
         private val BLOCKED_KEYWORDS = listOf(
             "phishing", "malware", "ransomware", "cp-", "csam", "childporn", "underage", "nonconsensual",
         )
+
+        fun extractMonogram(title: String, url: String): String {
+            val cleanedTitle = title.trim().filter { it.isLetterOrDigit() || it == ' ' }
+            if (cleanedTitle.isNotBlank()) {
+                val words = cleanedTitle.split(Regex("\\s+")).filter { it.isNotBlank() }
+                if (words.size >= 2) return "${words[0].first()}${words[1].first()}".uppercase()
+                return cleanedTitle.take(2).uppercase()
+            }
+            val host = runCatching { URI(url).host.orEmpty() }.getOrDefault("").removePrefix("www.")
+            return host.take(2).uppercase().ifBlank { "18" }
+        }
 
         fun normalizeHttpsUrl(raw: String): String? {
             val trimmed = raw.trim()
