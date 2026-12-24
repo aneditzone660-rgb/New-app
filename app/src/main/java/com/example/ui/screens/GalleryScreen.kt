@@ -705,25 +705,7 @@ fun ZoomableImageView(uri: Any, contentDescription: String) {
 
 @Composable
 fun InlineVideoPlayer(uri: Uri, modifier: Modifier = Modifier) {
-    var videoViewRef by remember { mutableStateOf<VideoView?>(null) }
-    DisposableEffect(uri) {
-        onDispose {
-            runCatching { videoViewRef?.stopPlayback() }
-        }
-    }
-    AndroidView(
-        factory = { ctx ->
-            VideoView(ctx).apply {
-                val controller = MediaController(ctx)
-                controller.setAnchorView(this)
-                setMediaController(controller)
-                setVideoURI(uri)
-                setOnPreparedListener { start() }
-                videoViewRef = this
-            }
-        },
-        modifier = modifier,
-    )
+    KazisMedia3InlinePlayer(uri = uri, modifier = modifier)
 }
 
 @Composable

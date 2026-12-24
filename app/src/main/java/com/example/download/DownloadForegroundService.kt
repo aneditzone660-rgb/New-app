@@ -25,7 +25,8 @@ import kotlinx.coroutines.launch
 
 /**
  * Data-sync foreground service that keeps active KazisTube downloads alive when
- * the user switches apps or turns off the screen, posting clean progress notifications.
+ * the user switches apps or turns off the screen, posting clean progress,
+ * completion (tap to open the file), and failure notifications.
  */
 class DownloadForegroundService : Service() {
 
@@ -35,11 +36,11 @@ class DownloadForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        ensureChannel()
+        ensureChannels()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val initialNotification = buildNotification(
+        val initialNotification = buildProgressNotification(
             title = "KazisTube Downloads",
             content = "Preparing download queue…",
             progress = 0,
@@ -63,11 +64,21 @@ class DownloadForegroundService : Service() {
         }
 
         serviceScope.launch {
-            var lastCompletedSeen: String? = null
+            var lastCompletedIdSeen = 0L
+            var lastFailedIdSeen = 0L
             app.downloadManager.notificationSnapshot.collectLatest { snap ->
-                if (!snap.lastCompletedTitle.isNullOrBlank() && snap.lastCompletedTitle != lastCompletedSeen) {
-                    lastCompletedSeen = snap.lastCompletedTitle
-                    postCompletionNotification(snap.lastCompletedTitle)
+                if (snap.lastCompletedId > 0L && snap.lastCompletedId != lastCompletedIdSeen && !snap.lastCompletedTitle.isNullOrBlank()) {
+                    lastCompletedIdSeen = snap.lastCompletedId
+                    postCompletionNotification(snap.lastCompletedId, snap.lastCompletedTitle)
+                }
+
+                if (snap.lastFailedId > 0L && snap.lastFailedId != lastFailedIdSeen && !snap.lastFailedMessage.isNullOrBlank()) {
+                    lastFailedIdSeen = snap.lastFailedId
+                    postFailureNotification(
+                        snap.lastFailedId,
+                        snap.lastFailedTitle ?: "Download failed",
+                        snap.lastFailedMessage,
+                    )
                 }
 
                 if (snap.activeCount > 0) {
@@ -87,7 +98,7 @@ class DownloadForegroundService : Service() {
                     val mgr = getSystemService(NotificationManager::class.java)
                     mgr?.notify(
                         NOTIFICATION_ID,
-                        buildNotification(title, content, snap.progressPercent, snap.progressPercent == 0),
+                        buildProgressNotification(title, content, snap.progressPercent, snap.progressPercent == 0),
                     )
                 } else {
                     stopForeground(STOP_FOREGROUND_REMOVE)
@@ -104,7 +115,7 @@ class DownloadForegroundService : Service() {
         super.onDestroy()
     }
 
-    private fun buildNotification(
+    private fun buildProgressNotification(
         title: String,
         content: String,
         progress: Int,
@@ -120,7 +131,7 @@ class DownloadForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        return NotificationCompat.Builder(this, CHANNEL_PROGRESS_ID)
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle(title)
             .setContentText(content)
@@ -132,45 +143,80 @@ class DownloadForegroundService : Service() {
             .build()
     }
 
-    private fun postCompletionNotification(fileTitle: String) {
+    private fun postCompletionNotification(downloadId: Long, fileTitle: String) {
         val openIntent = PendingIntent.getActivity(
             this,
-            1,
+            downloadId.toInt() + 1000,
             Intent(this, MainActivity::class.java).apply {
                 putExtra(EXTRA_OPEN_DOWNLOADS, true)
+                putExtra(EXTRA_OPEN_DOWNLOAD_ID, downloadId)
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+        val notification = NotificationCompat.Builder(this, CHANNEL_ALERTS_ID)
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
-            .setContentTitle("Download complete")
+            .setContentTitle("Download complete — tap to play")
             .setContentText(fileTitle)
             .setContentIntent(openIntent)
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .build()
         getSystemService(NotificationManager::class.java)
-            ?.notify((System.currentTimeMillis() and 0x7FFF).toInt() + 100, notification)
+            ?.notify((downloadId and 0x7FFF).toInt() + 200, notification)
     }
 
-    private fun ensureChannel() {
+    private fun postFailureNotification(downloadId: Long, fileTitle: String, reason: String) {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            downloadId.toInt() + 3000,
+            Intent(this, MainActivity::class.java).apply {
+                putExtra(EXTRA_OPEN_DOWNLOADS, true)
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notification = NotificationCompat.Builder(this, CHANNEL_ALERTS_ID)
+            .setSmallIcon(android.R.drawable.stat_notify_error)
+            .setContentTitle("Failed: $fileTitle")
+            .setContentText(reason)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(reason))
+            .setContentIntent(openIntent)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .build()
+        getSystemService(NotificationManager::class.java)
+            ?.notify((downloadId and 0x7FFF).toInt() + 400, notification)
+    }
+
+    private fun ensureChannels() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
+            val mgr = getSystemService(NotificationManager::class.java) ?: return
+            val progressChannel = NotificationChannel(
+                CHANNEL_PROGRESS_ID,
                 getString(R.string.notification_channel_name),
                 NotificationManager.IMPORTANCE_LOW,
             ).apply {
                 description = getString(R.string.notification_channel_desc)
             }
-            getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
+            val alertsChannel = NotificationChannel(
+                CHANNEL_ALERTS_ID,
+                "Download Completed & Failed",
+                NotificationManager.IMPORTANCE_DEFAULT,
+            ).apply {
+                description = "Alerts when KazisTube finishes or fails a download"
+            }
+            mgr.createNotificationChannel(progressChannel)
+            mgr.createNotificationChannel(alertsChannel)
         }
     }
 
     companion object {
-        const val CHANNEL_ID = "kazistube_downloads"
+        const val CHANNEL_PROGRESS_ID = "kazistube_downloads"
+        const val CHANNEL_ALERTS_ID = "kazistube_download_alerts"
         const val NOTIFICATION_ID = 4101
         const val EXTRA_OPEN_DOWNLOADS = "open_downloads"
+        const val EXTRA_OPEN_DOWNLOAD_ID = "open_download_id"
 
         fun startOrUpdate(context: Context) {
             val intent = Intent(context, DownloadForegroundService::class.java)

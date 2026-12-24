@@ -58,19 +58,44 @@ object UrlAndFormatUtils {
         return lastSegment.substringAfterLast('.').lowercase(Locale.ROOT)
     }
 
+    private val AD_HOST_KEYWORDS = listOf(
+        "doubleclick.net", "googlesyndication", "googleadservices", "google-analytics.com",
+        "googletagmanager.com", "amazon-adsystem", "adservice.google", "imasdk.googleapis.com",
+        "exoclick", "trafficjunky", "juicyads", "popads", "popcash", "propellerads",
+        "taboola", "outbrain", "mgid.com", "revcontent", "adnxs.com", "pubmatic.com",
+        "rubiconproject.com", "criteo.com", "scorecardresearch.com", "moatads.com",
+        "advertising.com", "adroll.com", "serving-sys.com", "innovid.com", "teads.tv",
+        "smartadserver.com", "openx.net", "spotxchange.com", "springserve.com",
+    )
+
+    private val AD_PATH_KEYWORDS = listOf(
+        "/ads/", "/ad/", "/advert", "/preroll", "/midroll", "/postroll",
+        "/vast/", "/vpaid", "/adserver", "/adunit", "/sponsored",
+        "pagead/", "ima3", "/tracking", "/telemetry", "/analytics",
+        "/beacon", "/pixel", "promo_loop", "banner_video",
+    )
+
+    fun isAdOrTrackingUrl(url: String): Boolean {
+        val lower = url.lowercase(Locale.ROOT)
+        if (AD_HOST_KEYWORDS.any { lower.contains(it) }) return true
+        if (AD_PATH_KEYWORDS.any { lower.contains(it) }) return true
+        // Common query flags indicating ad creatives
+        if (lower.contains("ad_type=") || lower.contains("ad_break=") ||
+            lower.contains("vast=") || lower.contains("is_ad=1") ||
+            lower.contains("adtag=")
+        ) return true
+        return false
+    }
+
     fun isIgnoredAssetUrl(url: String): Boolean {
         val lower = url.lowercase(Locale.ROOT)
         val ext = extractExtension(lower)
         if (ext in IGNORED_EXTENSIONS) return true
-        // Skip common tracking/ad pixels and blank assets
-        if (lower.contains("doubleclick.net") ||
-            lower.contains("googlesyndication") ||
-            lower.contains("google-analytics.com") ||
-            lower.contains("/favicon") ||
+        if (lower.contains("/favicon") ||
             lower.startsWith("data:") ||
             lower.startsWith("blob:")
         ) return true
-        return false
+        return isAdOrTrackingUrl(lower)
     }
 
     fun isVideoUrl(url: String): Boolean = extractExtension(url) in VIDEO_EXTENSIONS

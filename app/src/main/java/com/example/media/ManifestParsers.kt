@@ -15,6 +15,7 @@ data class HlsMediaPlaylist(
     val isEncrypted: Boolean,
     val isLive: Boolean,
     val totalDurationSeconds: Double,
+    val initSegmentUrl: String? = null,
 )
 
 data class ParsedHlsMaster(
@@ -159,11 +160,17 @@ object ManifestParsers {
         var isEncrypted = false
         var hasEndList = false
         var duration = 0.0
+        var initSegmentUrl: String? = null
 
         for (line in lines) {
             when {
                 line.startsWith("#EXT-X-KEY:") && !line.contains("METHOD=NONE", ignoreCase = true) -> {
                     isEncrypted = true
+                }
+                line.startsWith("#EXT-X-MAP:") -> {
+                    Regex("URI=\"([^\"]+)\"").find(line)?.groupValues?.get(1)?.let { ref ->
+                        initSegmentUrl = resolveUrl(playlistUrl, ref)
+                    }
                 }
                 line == "#EXT-X-ENDLIST" -> {
                     hasEndList = true
@@ -183,6 +190,7 @@ object ManifestParsers {
             isEncrypted = isEncrypted,
             isLive = !hasEndList && segments.isNotEmpty(),
             totalDurationSeconds = duration,
+            initSegmentUrl = initSegmentUrl,
         )
     }
 

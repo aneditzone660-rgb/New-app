@@ -3,6 +3,7 @@ package com.example
 import android.webkit.WebViewClient
 import com.example.data.db.SearchEngine
 import com.example.media.ManifestParsers
+import com.example.media.MediaIntegrityValidator
 import com.example.util.NetworkConnectivityHelper
 import com.example.util.UrlAndFormatUtils
 import org.junit.Assert.assertEquals
@@ -174,5 +175,82 @@ class KazisTubeUnitTest {
         )
         assertEquals("Secure Connection Failed", ssl.first)
     }
-}
 
+    @Test
+    fun adFiltering_blocksPrerollAdNetworksAndTrackingVideos() {
+        assertTrue(UrlAndFormatUtils.isAdOrTrackingUrl("https://imasdk.googleapis.com/js/sdkloader/ima3.js"))
+        assertTrue(UrlAndFormatUtils.isAdOrTrackingUrl("https://cdn.example.com/ads/preroll_clip.mp4"))
+        assertTrue(UrlAndFormatUtils.isAdOrTrackingUrl("https://cdn.example.com/video.mp4?ad_type=vast"))
+        assertFalse(UrlAndFormatUtils.isCandidateMediaUrl("https://cdn.example.com/ads/preroll_clip.mp4"))
+        assertFalse(UrlAndFormatUtils.isAdOrTrackingUrl("https://archive.org/download/sample/movie_720p.mp4"))
+    }
+
+    @Test
+    fun describeWebViewError_classifiesAddressUnreachableAndNetworkChanged() {
+        val unreachable = NetworkConnectivityHelper.describeWebViewError(
+            WebViewClient.ERROR_CONNECT, "net::ERR_ADDRESS_UNREACHABLE", isOnline = true
+        )
+        assertEquals("Server Address Unreachable", unreachable.first)
+
+        val changed = NetworkConnectivityHelper.describeWebViewError(
+            WebViewClient.ERROR_IO, "net::ERR_NETWORK_CHANGED", isOnline = true
+        )
+        assertEquals("Network Changed", changed.first)
+
+        val disconnected = NetworkConnectivityHelper.describeWebViewError(
+            WebViewClient.ERROR_IO, "net::ERR_INTERNET_DISCONNECTED", isOnline = true
+        )
+        assertEquals("No Internet Connection", disconnected.first)
+    }
+
+    @Test
+    fun hlsMediaPlaylist_parsesExtXMapInitSegmentForFmp4() {
+        val fmp4Playlist = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-MAP:URI="init.mp4"
+            #EXTINF:6.0,
+            seg_001.m4s
+            #EXTINF:6.0,
+            seg_002.m4s
+            #EXT-X-ENDLIST
+        """.trimIndent()
+        val parsed = ManifestParsers.parseHlsMediaPlaylist(fmp4Playlist, "https://cdn.example.com/stream/index.m3u8")
+        assertEquals("https://cdn.example.com/stream/init.mp4", parsed.initSegmentUrl)
+        assertEquals(2, parsed.segmentUrls.size)
+        assertFalse(parsed.isLive)
+    }
+
+    @Test
+    fun mediaIntegrityValidator_detectsContainersAndRejectsHtmlErrorPages() {
+        val mp4Header = byteArrayOf(
+            0x00, 0x00, 0x00, 0x18,
+            'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte(),
+            'i'.code.toByte(), 's'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(),
+        )
+        val mp4 = MediaIntegrityValidator.detectContainerFromHeader(mp4Header)
+        assertEquals("MP4", mp4?.formatLabel)
+        assertEquals("video/mp4", mp4?.mimeType)
+
+        val webmHeader = byteArrayOf(
+            0x1A, 0x45, 0xDF.toByte(), 0xA3.toByte(),
+            0x01, 0x00, 0x00, 0x00, 'w'.code.toByte(), 'e'.code.toByte(), 'b'.code.toByte(), 'm'.code.toByte(),
+        )
+        val webm = MediaIntegrityValidator.detectContainerFromHeader(webmHeader)
+        assertEquals("WebM", webm?.formatLabel)
+        assertEquals("video/webm", webm?.mimeType)
+
+        val mp3Header = byteArrayOf('I'.code.toByte(), 'D'.code.toByte(), '3'.code.toByte(), 0x04, 0x00)
+        val mp3 = MediaIntegrityValidator.detectContainerFromHeader(mp3Header)
+        assertEquals("MP3", mp3?.formatLabel)
+        assertFalse(mp3?.isVideoContainer == true)
+
+        val htmlError = "<!DOCTYPE html><html><body>403 Forbidden</body></html>".toByteArray()
+        assertTrue(MediaIntegrityValidator.looksLikeTextErrorPayload(htmlError))
+        assertEquals(null, MediaIntegrityValidator.detectContainerFromHeader(htmlError))
+        assertFalse(MediaIntegrityValidator.isValidHlsSegmentHeader(htmlError, htmlError.size))
+
+        val tsSegment = ByteArray(188) { 0x00 }.apply { this[0] = 0x47 }
+        assertTrue(MediaIntegrityValidator.isValidHlsSegmentHeader(tsSegment, tsSegment.size))
+    }
+}

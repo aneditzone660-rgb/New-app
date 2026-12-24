@@ -585,7 +585,7 @@ fun BrowserScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Spacer(Modifier.height(20.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Button(
                                 onClick = { webViewCache[activeTab.id]?.reload() },
                                 modifier = Modifier.testTag("browser_error_retry_button"),
@@ -594,6 +594,20 @@ fun BrowserScreen(
                             }
                             Button(onClick = { onNavigateInput(homeUrl) }) {
                                 Text("Home")
+                            }
+                        }
+                        if (UrlAndFormatUtils.isSafeWebUrl(activeTab.url)) {
+                            Spacer(Modifier.height(8.dp))
+                            androidx.compose.material3.TextButton(
+                                onClick = {
+                                    runCatching {
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(activeTab.url)))
+                                    }
+                                }
+                            ) {
+                                Icon(Icons.Rounded.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Open in External Browser")
                             }
                         }
                     }
@@ -888,6 +902,7 @@ private fun createConfiguredWebView(
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
+                runCatching { CookieManager.getInstance().flush() }
                 val safeUrl = url.orEmpty()
                 onPageFinished(safeUrl, view?.title, view?.canGoBack() == true, view?.canGoForward() == true)
                 // Install hardened passive DOM observer for dynamically loaded <video>/<audio>
@@ -907,13 +922,22 @@ private fun createConfiguredWebView(
                     val rawDesc = error?.description?.toString().orEmpty()
                     // Ignore transient navigation cancellations during redirects (ERR_ABORTED)
                     if (rawDesc.contains("ERR_ABORTED", ignoreCase = true) ||
-                        code == WebViewClient.ERROR_REDIRECT_LOOP && rawDesc.isBlank()
+                        (code == WebViewClient.ERROR_REDIRECT_LOOP && rawDesc.isBlank())
                     ) {
                         return
                     }
+                    // On transient network switch, retry once automatically after short delay
+                    if (rawDesc.contains("ERR_NETWORK_CHANGED", ignoreCase = true) && view != null) {
+                        val key = request.url.toString()
+                        if (view.tag != key) {
+                            view.tag = key
+                            view.postDelayed({ view.reload() }, 600L)
+                            return
+                        }
+                    }
                     val online = NetworkConnectivityHelper.isInternetAvailable(context)
                     val (title, message) = NetworkConnectivityHelper.describeWebViewError(code, rawDesc, online)
-                    onPageError(title, message, !online, 0)
+                    onPageError(title, message, !online || rawDesc.contains("ERR_INTERNET_DISCONNECTED", true), 0)
                 }
             }
 

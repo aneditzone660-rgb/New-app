@@ -7,6 +7,7 @@ import com.example.data.db.DownloadStatus
 import com.example.data.repository.KazisRepository
 import com.example.media.ManifestParsers
 import com.example.media.MediaExtractorEngine
+import com.example.media.MediaIntegrityValidator
 import com.example.model.DetectedMedia
 import com.example.model.MediaFormatOption
 import com.example.util.NetworkConnectivityHelper
@@ -34,7 +35,10 @@ data class DownloadNotificationSnapshot(
     val primaryTitle: String = "",
     val progressPercent: Int = 0,
     val speedBytesPerSec: Long = 0L,
+    val lastCompletedId: Long = 0L,
     val lastCompletedTitle: String? = null,
+    val lastFailedId: Long = 0L,
+    val lastFailedTitle: String? = null,
     val lastFailedMessage: String? = null,
 )
 
@@ -261,7 +265,7 @@ class KazisDownloadManager(
                 "Network unavailable. Check your connection and tap Retry.",
                 httpCode = 0,
             )
-            emitFailure("Network unavailable")
+            emitFailure(entity.id, entity.title, "Network unavailable")
             return
         }
 
@@ -325,7 +329,7 @@ class KazisDownloadManager(
                     val retryAfter = resp.header("Retry-After")?.toLongOrNull()
                     val message = NetworkConnectivityHelper.describeHttpDownloadError(resp.code, retryAfter)
                     repository.updateDownloadStatus(entity.id, DownloadStatus.FAILED, message, httpCode = resp.code)
-                    emitFailure(message)
+                    emitFailure(entity.id, entity.title, message)
                     return
                 }
 
@@ -337,7 +341,7 @@ class KazisDownloadManager(
                     tempFile.delete()
                     val message = "Server returned $contentType instead of media. The link may have expired or require login."
                     repository.updateDownloadStatus(entity.id, DownloadStatus.FAILED, message, httpCode = resp.code)
-                    emitFailure(message)
+                    emitFailure(entity.id, entity.title, message)
                     return
                 }
 
@@ -359,7 +363,7 @@ class KazisDownloadManager(
                 if (totalBytes > 0 && (totalBytes - existingBytes) + 10_000_000L > freeSpace) {
                     val msg = "Insufficient storage space to continue download."
                     repository.updateDownloadStatus(entity.id, DownloadStatus.FAILED, msg)
-                    emitFailure(msg)
+                    emitFailure(entity.id, entity.title, msg)
                     return
                 }
 
@@ -415,17 +419,37 @@ class KazisDownloadManager(
                     runCatching { input.close() }
                 }
 
+                // Critical integrity & black-screen prevention gate BEFORE marking COMPLETED
+                val isExpectedAudio = entity.mimeType.startsWith("audio/", ignoreCase = true)
+                val validation = MediaIntegrityValidator.validateDownloadedFile(tempFile, isExpectedAudio)
+                if (!validation.isValid) {
+                    tempFile.delete()
+                    val reason = validation.errorReason ?: "Downloaded file failed media integrity verification."
+                    repository.updateDownloadStatus(entity.id, DownloadStatus.FAILED, reason)
+                    emitFailure(entity.id, entity.title, reason)
+                    return
+                }
+
+                // Use REAL detected container extension & MIME (never mislabel WebM/error as MP4!)
+                val realContainer = validation.container
+                val correctedMime = realContainer?.mimeType ?: entity.mimeType
+                val correctedFileName = if (realContainer != null) {
+                    val base = entity.fileName.substringBeforeLast('.', entity.fileName)
+                    "$base.${realContainer.extension}"
+                } else entity.fileName
+
                 val settings = repository.getSettings()
                 val saved = DownloadStorageHelper.finalizeCompletedFile(
                     context = context,
                     tempFile = tempFile,
-                    fileName = entity.fileName,
-                    mimeType = entity.mimeType,
+                    fileName = correctedFileName,
+                    mimeType = correctedMime,
                     location = entity.locationEnum,
                     safTreeUri = settings.defaultTreeUri,
                 )
                 repository.markDownloadCompleted(entity.id, saved.filePath, saved.contentUri, saved.finalSize)
                 _notificationSnapshot.value = _notificationSnapshot.value.copy(
+                    lastCompletedId = entity.id,
                     lastCompletedTitle = entity.title,
                     lastFailedMessage = null,
                 )
@@ -442,7 +466,7 @@ class KazisDownloadManager(
             tempFile.delete()
             val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "Download interrupted."
             repository.updateDownloadStatus(entity.id, DownloadStatus.FAILED, msg)
-            emitFailure(msg)
+            emitFailure(entity.id, entity.title, msg)
         } finally {
             pauseFlags.remove(entity.id)
             cancelFlags.remove(entity.id)
@@ -491,6 +515,26 @@ class KazisDownloadManager(
             val buffer = ByteArray(32 * 1024)
 
             FileOutputStream(tempFile, false).use { out ->
+                // If playlist uses fragmented MP4 (#EXT-X-MAP), download & prepend init segment first
+                // so the output file has valid track headers instead of playing as a black screen.
+                var isFmp4 = false
+                if (!parsed.initSegmentUrl.isNullOrBlank()) {
+                    isFmp4 = true
+                    val initReq = Request.Builder()
+                        .url(parsed.initSegmentUrl)
+                        .get()
+                        .apply { extractorEngine.applyPermittedHeaders(this, parsed.initSegmentUrl, targetMediaPlaylistUrl) }
+                        .build()
+                    okHttpClient.newCall(initReq).execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            throw IOException("Failed to fetch HLS init segment (HTTP ${resp.code}).")
+                        }
+                        resp.body?.byteStream()?.use { stream ->
+                            stream.copyTo(out, bufferSize = 32 * 1024)
+                        }
+                    }
+                }
+
                 for ((index, segmentUrl) in parsed.segmentUrls.withIndex()) {
                     if (cancelFlags[entity.id] == true) throw CancellationException("Cancelled")
                     if (pauseFlags[entity.id] == true) throw CancellationException("Paused")
@@ -498,7 +542,7 @@ class KazisDownloadManager(
                     val req = Request.Builder()
                         .url(segmentUrl)
                         .get()
-                        .apply { extractorEngine.applyPermittedHeaders(this, segmentUrl, entity.sourcePageUrl) }
+                        .apply { extractorEngine.applyPermittedHeaders(this, segmentUrl, targetMediaPlaylistUrl) }
                         .build()
 
                     okHttpClient.newCall(req).execute().use { resp ->
@@ -510,10 +554,17 @@ class KazisDownloadManager(
                         }
                         val input = resp.body?.byteStream() ?: throw IOException("Empty HLS segment")
                         input.use { stream ->
+                            var checkedHeader = false
                             while (true) {
                                 if (cancelFlags[entity.id] == true) throw CancellationException("Cancelled")
                                 val read = stream.read(buffer)
                                 if (read == -1) break
+                                if (!checkedHeader) {
+                                    checkedHeader = true
+                                    if (!MediaIntegrityValidator.isValidHlsSegmentHeader(buffer, read)) {
+                                        throw IOException("HLS segment ${index + 1} returned invalid or HTML error data.")
+                                    }
+                                }
                                 out.write(buffer, 0, read)
                                 downloadedBytes += read
                             }
@@ -543,19 +594,43 @@ class KazisDownloadManager(
                         speedBytesPerSec = speed,
                     )
                 }
+
+                // Update container hint for fMP4 HLS downloads
+                if (isFmp4) {
+                    out.flush()
+                }
             }
+
+            // Validate assembled HLS file before marking COMPLETED
+            val isExpectedAudio = entity.mimeType.startsWith("audio/", ignoreCase = true)
+            val validation = MediaIntegrityValidator.validateDownloadedFile(tempFile, isExpectedAudio)
+            if (!validation.isValid) {
+                tempFile.delete()
+                val reason = validation.errorReason ?: "Assembled HLS video failed integrity check."
+                repository.updateDownloadStatus(entity.id, DownloadStatus.FAILED, reason)
+                emitFailure(entity.id, entity.title, reason)
+                return
+            }
+
+            val realContainer = validation.container
+            val outMime = realContainer?.mimeType ?: entity.mimeType
+            val outName = if (realContainer != null) {
+                val base = entity.fileName.substringBeforeLast('.', entity.fileName)
+                "$base.${realContainer.extension}"
+            } else entity.fileName
 
             val settings = repository.getSettings()
             val saved = DownloadStorageHelper.finalizeCompletedFile(
                 context = context,
                 tempFile = tempFile,
-                fileName = entity.fileName,
-                mimeType = entity.mimeType,
+                fileName = outName,
+                mimeType = outMime,
                 location = entity.locationEnum,
                 safTreeUri = settings.defaultTreeUri,
             )
             repository.markDownloadCompleted(entity.id, saved.filePath, saved.contentUri, saved.finalSize)
             _notificationSnapshot.value = _notificationSnapshot.value.copy(
+                lastCompletedId = entity.id,
                 lastCompletedTitle = entity.title,
                 lastFailedMessage = null,
             )
@@ -567,7 +642,7 @@ class KazisDownloadManager(
             tempFile.delete()
             val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "HLS download failed."
             repository.updateDownloadStatus(entity.id, DownloadStatus.FAILED, msg)
-            emitFailure(msg)
+            emitFailure(entity.id, entity.title, msg)
         } finally {
             pauseFlags.remove(entity.id)
             cancelFlags.remove(entity.id)
@@ -589,7 +664,11 @@ class KazisDownloadManager(
         )
     }
 
-    private fun emitFailure(message: String) {
-        _notificationSnapshot.value = _notificationSnapshot.value.copy(lastFailedMessage = message)
+    private fun emitFailure(id: Long, title: String, message: String) {
+        _notificationSnapshot.value = _notificationSnapshot.value.copy(
+            lastFailedId = id,
+            lastFailedTitle = title,
+            lastFailedMessage = message,
+        )
     }
 }

@@ -76,22 +76,30 @@ object NetworkConnectivityHelper {
     fun describeWebViewError(errorCode: Int, rawDescription: String, isOnline: Boolean): Pair<String, String> {
         val desc = rawDescription.trim()
         return when {
-            !isOnline -> "No Internet Connection" to "Your device appears to be offline. Reconnect and tap Retry."
+            !isOnline || desc.contains("ERR_INTERNET_DISCONNECTED", ignoreCase = true) ->
+                "No Internet Connection" to "Your device appears to be offline. Reconnect to Wi-Fi or mobile data and tap Retry."
+            desc.contains("ERR_ADDRESS_UNREACHABLE", ignoreCase = true) ->
+                "Server Address Unreachable" to "Your device is online, but this website's IP address could not be reached. The site may be down, experiencing a temporary routing/IPv6 issue, or blocked by your ISP/network."
+            desc.contains("ERR_NETWORK_CHANGED", ignoreCase = true) ->
+                "Network Changed" to "Your connection switched while loading this page. Tap Retry to reload."
             errorCode == android.webkit.WebViewClient.ERROR_HOST_LOOKUP ||
                 desc.contains("ERR_NAME_NOT_RESOLVED", ignoreCase = true) ->
-                "Site Address Not Found" to "DNS lookup failed for this domain. Check the URL spelling or try again."
+                "Site Address Not Found" to "DNS lookup failed for this domain. Check the URL spelling, DNS settings, or try again."
             errorCode == android.webkit.WebViewClient.ERROR_TIMEOUT ||
                 desc.contains("ERR_CONNECTION_TIMED_OUT", ignoreCase = true) ||
                 desc.contains("TIMED_OUT", ignoreCase = true) ->
                 "Connection Timed Out" to "The server took too long to respond. Try refreshing in a moment."
             errorCode == android.webkit.WebViewClient.ERROR_CONNECT ||
                 desc.contains("ERR_CONNECTION_REFUSED", ignoreCase = true) ||
-                desc.contains("ERR_CONNECTION_RESET", ignoreCase = true) ->
-                "Could Not Connect" to "The website refused or reset the connection."
-            errorCode == android.webkit.WebViewClient.ERROR_FAILED_SSL_HANDSHAKE ->
-                "Secure Connection Failed" to "SSL certificate verification failed. KazisTube never bypasses SSL."
+                desc.contains("ERR_CONNECTION_RESET", ignoreCase = true) ||
+                desc.contains("ERR_CONNECTION_CLOSED", ignoreCase = true) ->
+                "Could Not Connect" to "The website refused, closed, or reset the connection."
+            errorCode == android.webkit.WebViewClient.ERROR_FAILED_SSL_HANDSHAKE ||
+                desc.contains("ERR_CERT_", ignoreCase = true) ||
+                desc.contains("ERR_SSL_", ignoreCase = true) ->
+                "Secure Connection Failed" to "SSL certificate verification failed. KazisTube strictly blocks untrusted certificates."
             errorCode == android.webkit.WebViewClient.ERROR_TOO_MANY_REQUESTS ->
-                "Too Many Requests" to "This website temporarily rate-limited your connection."
+                "Too Many Requests" to "This website temporarily rate-limited your connection. Wait a moment and retry."
             errorCode == android.webkit.WebViewClient.ERROR_UNSUPPORTED_SCHEME ->
                 "Unsupported Link" to "This link uses a scheme outside standard web browsing."
             else -> "Page Could Not Load" to desc.ifBlank { "The website returned an unexpected loading error." }

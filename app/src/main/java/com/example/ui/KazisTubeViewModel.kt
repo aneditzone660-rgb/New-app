@@ -28,6 +28,7 @@ import com.example.model.DetectionSource
 import com.example.model.ExtractionResult
 import com.example.model.MediaFormatOption
 import com.example.model.MediaKind
+import com.example.ui.screens.PlayerLaunchRequest
 import com.example.ui.theme.ThemeMode
 import com.example.util.NetworkConnectivityHelper
 import com.example.util.UrlAndFormatUtils
@@ -249,6 +250,10 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
     private val _formatSheetMedia = MutableStateFlow<DetectedMedia?>(null)
     val formatSheetMedia: StateFlow<DetectedMedia?> = _formatSheetMedia.asStateFlow()
 
+    private val _activePlayerRequest = MutableStateFlow<PlayerLaunchRequest?>(null)
+    val activePlayerRequest: StateFlow<PlayerLaunchRequest?> = _activePlayerRequest.asStateFlow()
+    private val _activePlayerMedia = MutableStateFlow<DetectedMedia?>(null)
+
     private val _backendTestState = MutableStateFlow<BackendTestState>(BackendTestState.Idle)
     val backendTestState: StateFlow<BackendTestState> = _backendTestState.asStateFlow()
 
@@ -356,6 +361,54 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
                     licenseInfo = video.licenseInfo,
                 )
             )
+        }
+        val directUrl = video.directMediaUrl
+        if (video.isDirectlyDownloadable && (UrlAndFormatUtils.isSafeWebUrl(directUrl) || video.id.startsWith("ia_"))) {
+            viewModelScope.launch {
+                val resolvedUrl = directUrl.ifBlank {
+                    discoveryService.resolveInternetArchiveMp4(video.id.removePrefix("ia_")).orEmpty()
+                }
+                if (UrlAndFormatUtils.isSafeWebUrl(resolvedUrl)) {
+                    val ext = UrlAndFormatUtils.extractExtension(resolvedUrl).ifBlank { "mp4" }
+                    val resLabel = NetworkConnectivityHelper.formatResolutionLabel(video.width, video.height, ext)
+                    val detected = DetectedMedia(
+                        id = video.id,
+                        title = video.title,
+                        sourcePageUrl = video.watchUrl.ifBlank { resolvedUrl },
+                        primaryUrl = resolvedUrl,
+                        thumbnailUrl = video.thumbnailUrl,
+                        kind = MediaKind.VIDEO,
+                        source = DetectionSource.MANUAL_SCAN,
+                        durationSeconds = video.durationSeconds.takeIf { it > 0 },
+                        formats = listOf(
+                            MediaFormatOption(
+                                id = "disc_${video.id}",
+                                url = resolvedUrl,
+                                container = ext.uppercase(),
+                                resolutionLabel = resLabel,
+                                mimeType = UrlAndFormatUtils.mimeTypeForExtension(ext),
+                                supportsResume = true,
+                                note = "${video.source.label} • ${video.licenseInfo}",
+                            )
+                        ),
+                        note = video.licenseInfo,
+                    )
+                    _activePlayerMedia.value = detected
+                    _activePlayerRequest.value = PlayerLaunchRequest(
+                        title = video.title,
+                        uri = resolvedUrl,
+                        refererUrl = video.watchUrl,
+                        mimeType = UrlAndFormatUtils.mimeTypeForExtension(ext),
+                        isLocalFile = false,
+                        downloadOptionAvailable = true,
+                        sourceLabel = video.source.label,
+                    )
+                    return@launch
+                }
+                val fallback = video.watchUrl
+                if (UrlAndFormatUtils.isSafeWebUrl(fallback)) openUrlInNewTab(fallback)
+            }
+            return
         }
         val target = video.watchUrl.ifBlank { video.directMediaUrl }
         if (UrlAndFormatUtils.isSafeWebUrl(target)) {
@@ -634,10 +687,12 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             val domItems = mutableListOf<DetectedMedia>()
             var hasBlobStream = false
+            var filteredAdsCount = 0
             runCatching {
                 val cleaned = rawJson.trim()
                 val root = JSONObject(cleaned)
                 hasBlobStream = root.optBoolean("hasBlobStream", false)
+                filteredAdsCount = root.optInt("filteredAdsCount", 0)
                 val items = root.optJSONArray("items")
                 if (items != null) {
                     for (i in 0 until items.length()) {
@@ -663,12 +718,15 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
             }
 
             val existing = _tabs.value.firstOrNull { it.id == tabId }?.detectedMedia.orEmpty()
-            val result = extractor.analyzeUrl(
+            val rawResult = extractor.analyzeUrl(
                 targetUrl = tab.url,
                 backendUrl = settings.value.extractorBackendUrl,
                 domCandidates = (existing + domItems),
                 hasBlobStream = hasBlobStream,
             )
+            val result = if (filteredAdsCount > 0 && rawResult.candidates.isNotEmpty()) {
+                rawResult.copy(statusMessage = "${rawResult.statusMessage} ($filteredAdsCount ad/tracking clip(s) filtered)")
+            } else rawResult
             result.candidates.forEach { appendDetectedMedia(tabId, it) }
             _lastExtractionResult.value = result
             _isAnalyzing.value = false
@@ -727,6 +785,82 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun dismissFormatSheet() {
         _formatSheetMedia.value = null
+    }
+
+    /**
+     * Mandatory Watch-before-Download flow: opens detected media directly in KazisTube's
+     * built-in Media3 ExoPlayer without requiring any download first.
+     */
+    fun watchDetectedMedia(media: DetectedMedia) {
+        val playable = media.formats.firstOrNull { !it.isDrmProtected && UrlAndFormatUtils.isSafeWebUrl(it.url) }
+            ?.url ?: media.primaryUrl
+        if (!UrlAndFormatUtils.isSafeWebUrl(playable)) {
+            emitMessage("No directly playable stream URL available. Opening source page in Browser.")
+            if (UrlAndFormatUtils.isSafeWebUrl(media.sourcePageUrl)) {
+                openUrlInNewTab(media.sourcePageUrl)
+            }
+            return
+        }
+        val canDownload = !media.isDrmProtected &&
+            media.formats.any { !it.isDrmProtected && !(it.isDash && it.requiresMuxing) }
+        _detectionSheetVisible.value = false
+        _formatSheetMedia.value = null
+        _activePlayerMedia.value = media
+        _activePlayerRequest.value = PlayerLaunchRequest(
+            title = media.title,
+            uri = playable,
+            refererUrl = media.sourcePageUrl,
+            mimeType = media.formats.firstOrNull()?.mimeType.orEmpty(),
+            isLocalFile = false,
+            isAudioOnly = media.kind == MediaKind.AUDIO,
+            downloadOptionAvailable = canDownload,
+            sourceLabel = UrlAndFormatUtils.extractHost(media.sourcePageUrl).ifBlank { "Web Stream" },
+        )
+        viewModelScope.launch {
+            repository.recordRecentlyWatched(
+                RecentlyWatchedEntity(
+                    videoId = media.id,
+                    title = media.title,
+                    sourceName = UrlAndFormatUtils.extractHost(media.sourcePageUrl).ifBlank { "Browser" },
+                    thumbnailUrl = media.thumbnailUrl,
+                    watchUrl = media.sourcePageUrl,
+                    directMediaUrl = playable,
+                    durationLabel = UrlAndFormatUtils.formatDuration(media.durationSeconds).orEmpty(),
+                    licenseInfo = media.note,
+                )
+            )
+        }
+    }
+
+    fun openDownloadInInternalPlayer(entity: DownloadEntity, resolvedUri: String) {
+        _activePlayerMedia.value = null
+        _activePlayerRequest.value = PlayerLaunchRequest(
+            title = entity.title.ifBlank { entity.fileName },
+            uri = resolvedUri,
+            mimeType = entity.mimeType,
+            isLocalFile = true,
+            isAudioOnly = entity.mimeType.startsWith("audio/", ignoreCase = true),
+            downloadOptionAvailable = false,
+            sourceLabel = "Local • ${entity.formatLabel} ${entity.resolutionLabel}".trim(),
+        )
+    }
+
+    fun openDownloadByIdFromNotification(id: Long, onResolved: (DownloadEntity) -> Unit) {
+        viewModelScope.launch {
+            val entity = repository.getDownload(id) ?: return@launch
+            onResolved(entity)
+        }
+    }
+
+    fun downloadFromActivePlayer() {
+        val media = _activePlayerMedia.value ?: return
+        _activePlayerRequest.value = null
+        openFormatSelection(media)
+    }
+
+    fun closePlayer() {
+        _activePlayerRequest.value = null
+        _activePlayerMedia.value = null
     }
 
     fun startDownload(

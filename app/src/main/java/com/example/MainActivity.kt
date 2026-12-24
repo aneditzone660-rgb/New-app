@@ -76,6 +76,7 @@ import com.example.ui.screens.FileManagerScreen
 import com.example.ui.screens.FormatSelectionSheet
 import com.example.ui.screens.GalleryScreen
 import com.example.ui.screens.HomeScreen
+import com.example.ui.screens.KazisMediaPlayerScreen
 import com.example.ui.screens.PrivateStoreScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.KazisTubeTheme
@@ -108,6 +109,12 @@ class MainActivity : FragmentActivity() {
         if (intent == null) return
         if (intent.getBooleanExtra(DownloadForegroundService.EXTRA_OPEN_DOWNLOADS, false)) {
             viewModel.selectTab(MainNavTab.DOWNLOADS)
+            val openId = intent.getLongExtra(DownloadForegroundService.EXTRA_OPEN_DOWNLOAD_ID, 0L)
+            if (openId > 0L) {
+                viewModel.openDownloadByIdFromNotification(openId) { entity ->
+                    openDownloadedFile(this, entity, viewModel)
+                }
+            }
             return
         }
         if (intent.action == Intent.ACTION_SEND && intent.type == "text/plain") {
@@ -176,6 +183,7 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
     val detectionSheetVisible by viewModel.detectionSheetVisible.collectAsStateWithLifecycle()
     val lastExtractionResult by viewModel.lastExtractionResult.collectAsStateWithLifecycle()
     val formatSheetMedia by viewModel.formatSheetMedia.collectAsStateWithLifecycle()
+    val activePlayerRequest by viewModel.activePlayerRequest.collectAsStateWithLifecycle()
     val backendTestState by viewModel.backendTestState.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -210,6 +218,16 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
     val showBottomBar = activeOverlay == ActiveOverlay.NONE
 
     KazisTubeTheme(themeMode = themeMode) {
+        // Full-screen Media3 ExoPlayer overlay (Watch-before-Download & local playback)
+        activePlayerRequest?.let { req ->
+            KazisMediaPlayerScreen(
+                request = req,
+                onClose = viewModel::closePlayer,
+                onDownloadClick = if (req.downloadOptionAvailable) viewModel::downloadFromActivePlayer else null,
+            )
+            return@KazisTubeTheme
+        }
+
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
             val useRail = maxWidth >= 840.dp
 
@@ -323,6 +341,7 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
                                 MainNavTab.HOME -> HomeScreen(
                                     recentDownloads = allDownloads,
                                     recentlyWatched = recentlyWatched,
+                                    browserHistory = history,
                                     activeCount = activeDownloads.size,
                                     selectedCategory = selectedCategory,
                                     discoveryVideos = discoveryVideos,
@@ -344,13 +363,9 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
                                     onOpenGallery = { viewModel.selectTab(MainNavTab.GALLERY) },
                                     onOpenFileManager = { viewModel.openOverlay(ActiveOverlay.FILE_MANAGER) },
                                     onOpenPrivateStore = { viewModel.openOverlay(ActiveOverlay.PRIVATE_STORE) },
-                                    onPauseDownload = viewModel::pauseDownload,
-                                    onResumeDownload = viewModel::resumeDownload,
-                                    onCancelDownload = viewModel::cancelDownload,
-                                    onRetryDownload = viewModel::retryDownload,
+                                    onOpenSettings = { viewModel.selectTab(MainNavTab.SETTINGS) },
                                     onOpenFile = { entity -> openDownloadedFile(context, entity, viewModel) },
                                     onShareFile = { entity -> shareDownloadedFile(context, entity, viewModel) },
-                                    onRequestDelete = { deleteCandidate = it },
                                 )
 
                                 MainNavTab.BROWSER -> BrowserScreen(
@@ -462,6 +477,7 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
                         lastExtractionResult?.pageUrl?.let { viewModel.analyzeDirectUrl(it) }
                     }
                 },
+                onWatchMedia = viewModel::watchDetectedMedia,
                 onSelectMedia = viewModel::openFormatSelection,
                 onOpenSettings = { viewModel.selectTab(MainNavTab.SETTINGS) },
                 onDismiss = viewModel::dismissDetectionSheet,
@@ -474,6 +490,7 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
                 media = media,
                 defaultLocation = settings.defaultLocationEnum,
                 defaultTreeUri = settings.defaultTreeUri,
+                onWatchFirst = viewModel::watchDetectedMedia,
                 onStartDownload = { fmt, name, loc ->
                     viewModel.startDownload(media, fmt, name, loc)
                 },
@@ -538,6 +555,18 @@ private fun openDownloadedFile(
     entity: DownloadEntity,
     viewModel: KazisTubeViewModel,
 ) {
+    val uri = DownloadStorageHelper.resolveUri(context, entity)
+    if (uri == null) {
+        viewModel.emitMessage("File not found on storage.")
+        return
+    }
+    // Open downloaded video & audio directly inside KazisTube's built-in Media3 Player
+    if (entity.mimeType.startsWith("video/", ignoreCase = true) ||
+        entity.mimeType.startsWith("audio/", ignoreCase = true)
+    ) {
+        viewModel.openDownloadInInternalPlayer(entity, uri.toString())
+        return
+    }
     val intent = DownloadStorageHelper.buildOpenIntent(context, entity)
     if (intent == null) {
         viewModel.emitMessage("File not found on storage.")

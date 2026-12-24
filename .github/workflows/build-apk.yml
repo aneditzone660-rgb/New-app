@@ -47,7 +47,7 @@ jobs:
             "platform-tools" \
             "platforms;android-36" \
             "platforms;android-37.0" \
-            "build-tools;36.0.0" || sdkmanager --install "platform-tools" "platforms;android-37" "build-tools;37.0.0"
+            "build-tools;37.0.0" || sdkmanager --install "platform-tools" "platforms;android-37" "build-tools;37.0.0"
           sdkmanager --list_installed
 
       - name: Ensure Gradle wrapper is executable
@@ -107,14 +107,15 @@ jobs:
           body: |
             ## KazisTube v1.0.0 — by KazisMods
 
-            Complete Android browser-integrated media detector and download manager.
+            Complete Android browser-integrated media player, smart detector, gallery, private vault, SAF file manager, and download manager.
 
             ### Highlights
-            - Multi-tab secure WebView browser (Google/DuckDuckGo/Bing, desktop site, fullscreen video, SSL protection)
-            - Automatic network & DOM `<video>`/`<audio>` detection + dedicated manual page scan button
-            - Direct MP4/WebM/audio & VOD HLS (`.m3u8`) playlist downloading with real HTTP Range pause/resume detection
-            - Room database for downloads, bookmarks, browsing history, and settings
-            - Optional self-hosted `yt-dlp` extractor backend included under `/backend`
+            - Redesigned Home Page with search suggestions, 6 video site shortcuts (YouTube, MovieBox, Vimeo, Internet Archive, Pexels, Pixabay), compact workspace hub, and completed Recent Downloads
+            - Multi-tab secure WebView browser with live connectivity handling, honest DNS/HTTP/unreachable diagnostics, strict SSL, and cookie-jar session sharing
+            - Smart automatic & manual video detection with multi-signal advertisement filtering
+            - **Watch before Download** on every supported video using the built-in **AndroidX Media3 ExoPlayer** (HLS, DASH, MP4, WebM, audio, brightness, volume, rotation, 10s seeking, speed, lock controls)
+            - Repaired download engine with magic-byte container detection, MediaExtractor playable-track verification, `#EXT-X-MAP` fMP4 HLS init support, HTTP 401/403/404/410/429 handling, and one-shot expired-URL re-extraction
+            - Internal Media Library (Videos, Audio, Photos, Albums, Favorites, Other Files), SAF File Manager, and Keystore AES-256-GCM encrypted Private Store
 
             Download **`KazisTube.apk`** below to install on Android 7.0+ (API 24+).
           files: KazisTube.apk
