@@ -43,11 +43,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import com.example.R
 import com.example.data.db.DownloadEntity
 import com.example.data.db.DownloadStatus
 import com.example.ui.theme.AmberContainer
@@ -59,6 +63,34 @@ import com.example.ui.theme.EmeraldSuccess
 import com.example.ui.theme.RoseContainer
 import com.example.ui.theme.RoseError
 import com.example.util.UrlAndFormatUtils
+
+/**
+ * Official KazisTube brand logo used consistently across the Home header,
+ * Splash screen, About page, Settings, empty states, and error views.
+ */
+@Composable
+fun KazisBrandLogo(
+    size: Dp = 42.dp,
+    cornerRadius: Dp = (size * 0.26f),
+    contentDescription: String? = "KazisTube official logo",
+    modifier: Modifier = Modifier,
+) {
+    val previewPainter = if (LocalInspectionMode.current) {
+        painterResource(id = R.drawable.img_kazistube_logo)
+    } else {
+        null
+    }
+    AsyncImage(
+        model = R.drawable.img_kazistube_logo,
+        contentDescription = contentDescription,
+        placeholder = previewPainter,
+        error = previewPainter,
+        contentScale = ContentScale.Crop,
+        modifier = modifier
+            .size(size)
+            .clip(RoundedCornerShape(cornerRadius)),
+    )
+}
 
 @Composable
 fun KazisBadgePill(

@@ -132,7 +132,7 @@ class DownloadForegroundService : Service() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_PROGRESS_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setSmallIcon(R.drawable.ic_notification_kazistube)
             .setContentTitle(title)
             .setContentText(content)
             .setContentIntent(openIntent)
@@ -155,7 +155,7 @@ class DownloadForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val notification = NotificationCompat.Builder(this, CHANNEL_ALERTS_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setSmallIcon(R.drawable.ic_notification_kazistube)
             .setContentTitle("Download complete — tap to play")
             .setContentText(fileTitle)
             .setContentIntent(openIntent)
@@ -177,7 +177,7 @@ class DownloadForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val notification = NotificationCompat.Builder(this, CHANNEL_ALERTS_ID)
-            .setSmallIcon(android.R.drawable.stat_notify_error)
+            .setSmallIcon(R.drawable.ic_notification_kazistube)
             .setContentTitle("Failed: $fileTitle")
             .setContentText(reason)
             .setStyle(NotificationCompat.BigTextStyle().bigText(reason))

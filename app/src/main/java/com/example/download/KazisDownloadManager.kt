@@ -8,6 +8,7 @@ import com.example.data.repository.KazisRepository
 import com.example.media.ManifestParsers
 import com.example.media.MediaExtractorEngine
 import com.example.media.MediaIntegrityValidator
+import com.example.media.MediaStreamMerger
 import com.example.model.DetectedMedia
 import com.example.model.MediaFormatOption
 import com.example.util.NetworkConnectivityHelper
@@ -74,10 +75,17 @@ class KazisDownloadManager(
         if (format.isDrmProtected || media.isDrmProtected) {
             return Result.failure(IllegalStateException("This stream is DRM-protected and cannot be downloaded."))
         }
-        if (format.isDash && format.requiresMuxing) {
+        if (format.requiresMuxing && format.audioStreamUrl.isBlank()) {
             return Result.failure(
                 IllegalStateException(
-                    "DASH adaptive tracks require audio/video muxing. Configure an optional self-hosted backend or pick a direct MP4/HLS stream."
+                    "DASH/video-only adaptive tracks require audio/video muxing. Configure an optional self-hosted backend or pick a direct MP4/HLS stream."
+                )
+            )
+        }
+        if (format.isHls && format.audioStreamUrl.isNotBlank()) {
+            return Result.failure(
+                IllegalStateException(
+                    "This HLS stream stores audio in a separate playlist that requires an external muxer. Pick a combined stream or configure the optional self-hosted backend."
                 )
             )
         }
@@ -130,7 +138,11 @@ class KazisDownloadManager(
                 supportsResume = format.supportsResume && !format.isHls,
                 isHls = format.isHls,
                 downloadLocation = location.name,
-                extractionMeta = media.source.name,
+                extractionMeta = if (format.audioStreamUrl.isNotBlank() && !format.isHls) {
+                    "MUX|${format.audioStreamUrl}"
+                } else {
+                    media.source.name
+                },
             )
         )
 
@@ -272,8 +284,120 @@ class KazisDownloadManager(
 
         if (entity.isHls) {
             downloadHlsStream(entity)
+        } else if (entity.extractionMeta.startsWith("MUX|")) {
+            val audioUrl = entity.extractionMeta.removePrefix("MUX|").trim()
+            downloadAndMuxMp4Pair(entity, audioUrl)
         } else {
             downloadDirectFile(entity, allowReextract)
+        }
+    }
+
+    private suspend fun downloadAndMuxMp4Pair(entity: DownloadEntity, audioUrl: String) {
+        val tempVideo = DownloadStorageHelper.getTempFile(context, entity.id, "v_${entity.fileName}")
+        val tempAudio = DownloadStorageHelper.getTempFile(context, entity.id, "a_${entity.fileName}.m4a")
+        val tempMerged = DownloadStorageHelper.getTempFile(context, entity.id, entity.fileName)
+        try {
+            if (!UrlAndFormatUtils.isSafeWebUrl(audioUrl)) {
+                throw IOException("Invalid companion audio stream URL.")
+            }
+            repository.updateDownloadProgress(
+                id = entity.id,
+                status = DownloadStatus.DOWNLOADING,
+                downloaded = 0L,
+                total = -1L,
+                speed = 0L,
+                eta = -1L,
+                supportsResume = false,
+            )
+            refreshNotificationState(entity.title)
+
+            var downloadedBytes = 0L
+            val startedMs = System.currentTimeMillis()
+            val buffer = ByteArray(64 * 1024)
+
+            suspend fun fetchTrack(url: String, dest: java.io.File) {
+                val req = Request.Builder()
+                    .url(url)
+                    .get()
+                    .apply { extractorEngine.applyPermittedHeaders(this, url, entity.sourcePageUrl) }
+                    .build()
+                okHttpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful && resp.code != 206) {
+                        throw IOException(NetworkConnectivityHelper.describeHttpDownloadError(resp.code))
+                    }
+                    val input = resp.body?.byteStream() ?: throw IOException("Empty media track response.")
+                    input.use { stream ->
+                        FileOutputStream(dest, false).use { fos ->
+                            while (true) {
+                                if (cancelFlags[entity.id] == true) throw CancellationException("Cancelled")
+                                if (pauseFlags[entity.id] == true) throw CancellationException("Paused")
+                                val read = stream.read(buffer)
+                                if (read == -1) break
+                                fos.write(buffer, 0, read)
+                                downloadedBytes += read
+                            }
+                            fos.flush()
+                        }
+                    }
+                }
+            }
+
+            fetchTrack(entity.mediaUrl, tempVideo)
+            fetchTrack(audioUrl, tempAudio)
+
+            val mergeRes = MediaStreamMerger.muxVideoAndAudio(
+                videoFile = tempVideo,
+                audioFile = tempAudio,
+                outputFile = tempMerged,
+                onCancelled = { cancelFlags[entity.id] == true || pauseFlags[entity.id] == true },
+            )
+            mergeRes.getOrThrow()
+
+            val validation = MediaIntegrityValidator.validateDownloadedFile(tempMerged, expectedAudioOnly = false)
+            if (!validation.isValid) {
+                throw IOException(validation.errorReason ?: "Merged MP4 failed integrity verification.")
+            }
+
+            val base = entity.fileName.substringBeforeLast('.', entity.fileName)
+            val outName = "$base.mp4"
+            val settings = repository.getSettings()
+            val saved = DownloadStorageHelper.finalizeCompletedFile(
+                context = context,
+                tempFile = tempMerged,
+                fileName = outName,
+                mimeType = "video/mp4",
+                location = entity.locationEnum,
+                safTreeUri = settings.defaultTreeUri,
+            )
+            repository.markDownloadCompleted(
+                id = entity.id,
+                filePath = saved.filePath,
+                contentUri = saved.contentUri,
+                finalBytes = saved.finalSize,
+                fileName = outName,
+                mimeType = "video/mp4",
+                formatLabel = "MP4",
+            )
+            val elapsed = ((System.currentTimeMillis() - startedMs) / 1000L).coerceAtLeast(1L)
+            refreshNotificationState(entity.title, saved.finalSize, saved.finalSize, saved.finalSize / elapsed)
+            _notificationSnapshot.value = _notificationSnapshot.value.copy(
+                lastCompletedId = entity.id,
+                lastCompletedTitle = entity.title,
+                lastFailedMessage = null,
+            )
+        } catch (_: CancellationException) {
+            val status = if (cancelFlags[entity.id] == true) DownloadStatus.CANCELLED else DownloadStatus.PAUSED
+            repository.updateDownloadStatus(entity.id, status, null)
+        } catch (e: Exception) {
+            val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "Audio/video merge failed."
+            repository.updateDownloadStatus(entity.id, DownloadStatus.FAILED, msg)
+            emitFailure(entity.id, entity.title, msg)
+        } finally {
+            tempVideo.delete()
+            tempAudio.delete()
+            tempMerged.delete()
+            pauseFlags.remove(entity.id)
+            cancelFlags.remove(entity.id)
         }
     }
 

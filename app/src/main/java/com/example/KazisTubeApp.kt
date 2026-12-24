@@ -37,6 +37,12 @@ class KazisTubeApp : Application(), ImageLoaderFactory {
     lateinit var vaultCrypto: VaultCryptoManager
         private set
 
+    lateinit var adultSecurity: com.example.adult.AdultModeSecurityManager
+        private set
+
+    lateinit var adultStore: com.example.adult.AdultIsolatedStore
+        private set
+
     override fun onCreate() {
         super.onCreate()
         database = KazisTubeDatabase.getInstance(this)
@@ -45,6 +51,8 @@ class KazisTubeApp : Application(), ImageLoaderFactory {
         extractorEngine = MediaExtractorEngine()
         discoveryService = FreeVideoDiscoveryService(extractorEngine.okHttpClient)
         vaultCrypto = VaultCryptoManager(this)
+        adultSecurity = com.example.adult.AdultModeSecurityManager(this)
+        adultStore = com.example.adult.AdultIsolatedStore(adultSecurity)
         downloadManager = KazisDownloadManager(
             context = this,
             repository = repository,

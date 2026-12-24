@@ -105,8 +105,10 @@ import com.example.media.WebMediaDetectorScripts
 import com.example.model.BrowserTab
 import com.example.util.NetworkConnectivityHelper
 import com.example.util.UrlAndFormatUtils
+import android.util.Log
 import kotlinx.coroutines.flow.SharedFlow
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicBoolean
 
 private class ValidatedMediaBridge(
     private val expectedTabId: String,
@@ -171,38 +173,97 @@ fun BrowserScreen(
     var fullscreenView by remember { mutableStateOf<View?>(null) }
     var fullscreenCallback by remember { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
 
-    // Cache one WebView instance per open tab so switching tabs preserves state
+    // Cache live WebView instances (capped to reduce renderer memory pressure)
     val webViewCache = remember { mutableStateMapOf<String, WebView>() }
+    val webViewDisposedFlags = remember { mutableMapOf<String, AtomicBoolean>() }
+    val webViewLastUsed = remember { mutableMapOf<String, Long>() }
+    // Track tabs whose renderer crashed so we don't spin-loop recreating a dead WebView
+    val crashedTabIds = remember { mutableStateMapOf<String, Boolean>() }
 
-    // Clean up closed tabs' WebViews to prevent memory leaks
-    LaunchedEffect(tabs.map { it.id }) {
+    fun evictAndDestroyTab(tabId: String) {
+        webViewDisposedFlags.remove(tabId)?.set(true)
+        webViewLastUsed.remove(tabId)
+        webViewCache.remove(tabId)?.let { destroyWebViewSafely(it) }
+    }
+
+    fun reloadOrRecreateActiveTab() {
+        val tabId = activeTab.id
+        val wasCrashed = crashedTabIds.remove(tabId) == true
+        val existing = webViewCache[tabId]
+        if (wasCrashed || existing == null) {
+            evictAndDestroyTab(tabId)
+            onPageStarted(tabId, activeTab.url)
+        } else {
+            existing.reload()
+        }
+    }
+
+    // Track most recently used timestamp for LRU eviction
+    LaunchedEffect(activeTab.id) {
+        webViewLastUsed[activeTab.id] = System.currentTimeMillis()
+        // Keep active tab resumed and high priority; pause/waive inactive background tabs
+        webViewCache.forEach { (id, wv) ->
+            if (id == activeTab.id) {
+                runCatching {
+                    wv.onResume()
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true)
+                    }
+                }
+            } else {
+                runCatching {
+                    wv.onPause()
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_WAIVED, true)
+                    }
+                }
+            }
+        }
+    }
+
+    // Clean up closed tabs' WebViews and cap total live renderers to prevent OOM kills
+    LaunchedEffect(tabs.map { it.id }, activeTab.id) {
         val aliveIds = tabs.map { it.id }.toSet()
         val deadIds = webViewCache.keys.filter { it !in aliveIds }
         deadIds.forEach { id ->
-            webViewCache.remove(id)?.apply {
-                stopLoading()
-                removeJavascriptInterface("KazisMediaBridge")
-                destroy()
-            }
+            crashedTabIds.remove(id)
+            evictAndDestroyTab(id)
+        }
+        crashedTabIds.keys.filter { it !in aliveIds }.forEach { crashedTabIds.remove(it) }
+
+        val maxLiveWebViews = 3
+        if (webViewCache.size > maxLiveWebViews) {
+            val evictCandidates = webViewCache.keys
+                .filter { it != activeTab.id }
+                .sortedBy { webViewLastUsed[it] ?: 0L }
+                .take(webViewCache.size - maxLiveWebViews)
+            evictCandidates.forEach { evictAndDestroyTab(it) }
         }
     }
 
     DisposableEffect(Unit) {
         onDispose {
-            fullscreenCallback?.onCustomViewHidden()
-            webViewCache.values.forEach { wv ->
-                wv.stopLoading()
-                wv.removeJavascriptInterface("KazisMediaBridge")
-                wv.destroy()
-            }
-            webViewCache.clear()
+            runCatching { fullscreenCallback?.onCustomViewHidden() }
+            fullscreenView = null
+            fullscreenCallback = null
+            val allIds = webViewCache.keys.toList()
+            allIds.forEach { evictAndDestroyTab(it) }
+            webViewDisposedFlags.values.forEach { it.set(true) }
+            webViewDisposedFlags.clear()
+            webViewLastUsed.clear()
+            crashedTabIds.clear()
         }
     }
 
     // Handle external navigation commands from ViewModel
     LaunchedEffect(navigationCommand) {
         navigationCommand.collect { (tabId, url) ->
-            webViewCache[tabId]?.loadUrl(url)
+            // Clear crash flag so AndroidView.update creates a fresh WebView at the new URL
+            crashedTabIds.remove(tabId)
+            val wv = webViewCache[tabId]
+            if (wv != null && webViewDisposedFlags[tabId]?.get() != true) {
+                wv.loadUrl(url)
+            }
         }
     }
 
@@ -210,7 +271,7 @@ fun BrowserScreen(
     LaunchedEffect(manualScanRequest) {
         manualScanRequest.collect { tabId ->
             val wv = webViewCache[tabId]
-            if (wv == null) {
+            if (wv == null || crashedTabIds[tabId] == true || webViewDisposedFlags[tabId]?.get() == true) {
                 onManualScanResult(tabId, "{}")
             } else {
                 wv.evaluateJavascript(WebMediaDetectorScripts.MANUAL_SCAN_JS) { value ->
@@ -228,6 +289,7 @@ fun BrowserScreen(
     // Sync desktop user-agent dynamically when toggled (clean standard Chrome UA)
     LaunchedEffect(activeTab.id, activeTab.isDesktopMode) {
         val wv = webViewCache[activeTab.id] ?: return@LaunchedEffect
+        if (webViewDisposedFlags[activeTab.id]?.get() == true) return@LaunchedEffect
         val targetUa = if (activeTab.isDesktopMode) {
             DESKTOP_CHROME_UA
         } else {
@@ -243,7 +305,7 @@ fun BrowserScreen(
     var wasOffline by remember { mutableStateOf(!isOnline) }
     LaunchedEffect(isOnline) {
         if (isOnline && wasOffline && activeTab.errorIsOffline) {
-            webViewCache[activeTab.id]?.reload()
+            reloadOrRecreateActiveTab()
         }
         wasOffline = !isOnline
     }
@@ -492,12 +554,21 @@ fun BrowserScreen(
                 },
                 update = { container ->
                     val tabId = activeTab.id
+                    if (crashedTabIds[tabId] == true) {
+                        // Renderer crashed — keep viewport empty until user taps Retry or navigates
+                        container.removeAllViews()
+                        return@AndroidView
+                    }
                     val webView = webViewCache.getOrPut(tabId) {
+                        val disposedFlag = AtomicBoolean(false)
+                        webViewDisposedFlags[tabId] = disposedFlag
+                        webViewLastUsed[tabId] = System.currentTimeMillis()
                         createConfiguredWebView(
                             context = container.context,
                             tabId = tabId,
                             initialUrl = activeTab.url,
                             desktopMode = activeTab.isDesktopMode,
+                            isDisposed = { disposedFlag.get() },
                             onPageStarted = { url -> onPageStarted(tabId, url) },
                             onProgress = { pct -> onProgressChanged(tabId, pct) },
                             onPageFinished = { url, title, canBack, canFwd ->
@@ -515,6 +586,27 @@ fun BrowserScreen(
                             onHideFullscreen = {
                                 fullscreenView = null
                                 fullscreenCallback = null
+                            },
+                            onRendererGone = { deadView, didCrash ->
+                                if (webViewCache[tabId] === deadView) {
+                                    disposedFlag.set(true)
+                                    webViewDisposedFlags.remove(tabId)
+                                    webViewLastUsed.remove(tabId)
+                                    webViewCache.remove(tabId)
+                                } else {
+                                    disposedFlag.set(true)
+                                }
+                                crashedTabIds[tabId] = true
+                                runCatching { fullscreenCallback?.onCustomViewHidden() }
+                                fullscreenView = null
+                                fullscreenCallback = null
+                                destroyWebViewSafely(deadView)
+                                val msg = if (didCrash) {
+                                    "The browser renderer stopped unexpectedly. Tap Retry to reload this page in a fresh tab."
+                                } else {
+                                    "The system closed this tab's renderer to free memory. Tap Retry to reload it safely."
+                                }
+                                onPageError(tabId, "Tab Reload Needed", msg, false, 0)
                             },
                         )
                     }
@@ -587,7 +679,7 @@ fun BrowserScreen(
                         Spacer(Modifier.height(20.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Button(
-                                onClick = { webViewCache[activeTab.id]?.reload() },
+                                onClick = { reloadOrRecreateActiveTab() },
                                 modifier = Modifier.testTag("browser_error_retry_button"),
                             ) {
                                 Text("Retry")
@@ -678,7 +770,7 @@ fun BrowserScreen(
                     Icon(Icons.AutoMirrored.Rounded.ArrowForward, contentDescription = "Forward")
                 }
                 IconButton(
-                    onClick = { webViewCache[activeTab.id]?.reload() },
+                    onClick = { reloadOrRecreateActiveTab() },
                     modifier = Modifier.testTag("browser_refresh_button"),
                 ) {
                     Icon(Icons.Rounded.Refresh, contentDescription = "Refresh")
@@ -827,12 +919,35 @@ fun BrowserScreen(
 private const val DESKTOP_CHROME_UA =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
+private const val BROWSER_LOG_TAG = "KazisBrowser"
+
+/**
+ * Safely detaches and destroys a WebView instance following Android's lifecycle contract
+ * so Chromium never crashes on a still-attached or already-destroyed view.
+ */
+private fun destroyWebViewSafely(webView: WebView) {
+    runCatching {
+        (webView.parent as? ViewGroup)?.removeView(webView)
+        webView.stopLoading()
+        webView.onPause()
+        webView.removeJavascriptInterface("KazisMediaBridge")
+        webView.webChromeClient = null
+        webView.webViewClient = WebViewClient()
+        webView.clearHistory()
+        webView.removeAllViews()
+        webView.destroy()
+    }.onFailure { err ->
+        Log.w(BROWSER_LOG_TAG, "Non-fatal error while disposing WebView: ${err.message}")
+    }
+}
+
 @SuppressLint("SetJavaScriptEnabled")
 private fun createConfiguredWebView(
     context: android.content.Context,
     tabId: String,
     initialUrl: String,
     desktopMode: Boolean,
+    isDisposed: () -> Boolean,
     onPageStarted: (String) -> Unit,
     onProgress: (Int) -> Unit,
     onPageFinished: (String, String?, Boolean, Boolean) -> Unit,
@@ -841,8 +956,16 @@ private fun createConfiguredWebView(
     onDomMedia: (String) -> Unit,
     onShowFullscreen: (View, WebChromeClient.CustomViewCallback) -> Unit,
     onHideFullscreen: () -> Unit,
+    onRendererGone: (WebView, Boolean) -> Unit,
 ): WebView {
     return WebView(context).apply {
+        // Keep the active tab's renderer important while visible, but allow OS reclamation in background
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching {
+                setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true)
+            }
+        }
+
         // Enable cookies & third-party cookies so modern sites, sessions & media CDNs function properly
         runCatching {
             val cm = CookieManager.getInstance()
@@ -878,39 +1001,47 @@ private fun createConfiguredWebView(
 
         addJavascriptInterface(
             ValidatedMediaBridge(tabId) { _, payload ->
-                post { onDomMedia(payload) }
+                if (!isDisposed()) {
+                    post { if (!isDisposed()) onDomMedia(payload) }
+                }
             },
             "KazisMediaBridge",
         )
 
         webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                if (isDisposed()) return true
                 val url = request?.url?.toString() ?: return false
                 // Block unsafe schemes like file://, javascript:, or intent hijacking
                 return !UrlAndFormatUtils.isSafeWebUrl(url)
             }
 
             override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                if (isDisposed()) return null
                 val url = request?.url?.toString()
                 if (!url.isNullOrBlank() && UrlAndFormatUtils.isCandidateMediaUrl(url)) {
-                    post { onMediaRequest(url) }
+                    post { if (!isDisposed()) onMediaRequest(url) }
                 }
                 return super.shouldInterceptRequest(view, request)
             }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                if (isDisposed()) return
                 if (!url.isNullOrBlank()) onPageStarted(url)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
+                if (isDisposed() || view == null) return
                 runCatching { CookieManager.getInstance().flush() }
                 val safeUrl = url.orEmpty()
-                onPageFinished(safeUrl, view?.title, view?.canGoBack() == true, view?.canGoForward() == true)
+                onPageFinished(safeUrl, view.title, view.canGoBack(), view.canGoForward())
                 // Install hardened passive DOM observer for dynamically loaded <video>/<audio>
                 if (UrlAndFormatUtils.isSafeWebUrl(safeUrl)) {
-                    view?.evaluateJavascript(WebMediaDetectorScripts.AUTO_OBSERVER_JS, null)
+                    runCatching {
+                        view.evaluateJavascript(WebMediaDetectorScripts.AUTO_OBSERVER_JS, null)
+                    }
                 }
             }
 
@@ -920,6 +1051,7 @@ private fun createConfiguredWebView(
                 error: WebResourceError?,
             ) {
                 super.onReceivedError(view, request, error)
+                if (isDisposed()) return
                 if (request?.isForMainFrame == true) {
                     val code = error?.errorCode ?: WebViewClient.ERROR_UNKNOWN
                     val rawDesc = error?.description?.toString().orEmpty()
@@ -934,7 +1066,7 @@ private fun createConfiguredWebView(
                         val key = request.url.toString()
                         if (view.tag != key) {
                             view.tag = key
-                            view.postDelayed({ view.reload() }, 600L)
+                            view.postDelayed({ if (!isDisposed()) view.reload() }, 600L)
                             return
                         }
                     }
@@ -950,6 +1082,7 @@ private fun createConfiguredWebView(
                 errorResponse: WebResourceResponse?,
             ) {
                 super.onReceivedHttpError(view, request, errorResponse)
+                if (isDisposed()) return
                 val status = errorResponse?.statusCode ?: 0
                 if (request?.isForMainFrame == true && status >= 400) {
                     val reason = errorResponse?.reasonPhrase?.takeIf { it.isNotBlank() } ?: "Server error"
@@ -972,6 +1105,7 @@ private fun createConfiguredWebView(
             ) {
                 // Security requirement: NEVER bypass or ignore SSL certificate verification errors.
                 handler?.cancel()
+                if (isDisposed()) return
                 onPageError(
                     "Secure Connection Blocked",
                     "SSL certificate verification failed. KazisTube strictly blocks untrusted certificates.",
@@ -984,12 +1118,30 @@ private fun createConfiguredWebView(
                 view: WebView?,
                 detail: RenderProcessGoneDetail?,
             ): Boolean {
-                onPageError(
-                    "Tab Reload Needed",
-                    "The browser renderer stopped unexpectedly. Tap Retry to reload this page safely.",
-                    false,
-                    0,
+                val didCrash = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    detail?.didCrash() == true
+                } else {
+                    false
+                }
+                val priority = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    detail?.rendererPriorityAtExit() ?: -1
+                } else {
+                    -1
+                }
+                Log.w(
+                    BROWSER_LOG_TAG,
+                    "WebView renderer gone for tab=$tabId didCrash=$didCrash priority=$priority",
                 )
+                if (view != null) {
+                    onRendererGone(view, didCrash)
+                } else if (!isDisposed()) {
+                    onPageError(
+                        "Tab Reload Needed",
+                        "The browser renderer stopped unexpectedly. Tap Retry to reload this page safely.",
+                        false,
+                        0,
+                    )
+                }
                 return true
             }
         }
@@ -997,17 +1149,17 @@ private fun createConfiguredWebView(
         webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                 super.onProgressChanged(view, newProgress)
-                onProgress(newProgress)
+                if (!isDisposed()) onProgress(newProgress)
             }
 
             override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
-                if (view != null && callback != null) {
+                if (!isDisposed() && view != null && callback != null) {
                     onShowFullscreen(view, callback)
                 }
             }
 
             override fun onHideCustomView() {
-                onHideFullscreen()
+                if (!isDisposed()) onHideFullscreen()
             }
         }
 

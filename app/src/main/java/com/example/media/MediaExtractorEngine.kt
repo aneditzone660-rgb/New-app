@@ -198,6 +198,7 @@ class MediaExtractorEngine(
         widthHint: Int = 0,
         heightHint: Int = 0,
         durationHint: Double? = null,
+        labelHint: String = "",
     ): DetectedMedia? = withContext(Dispatchers.IO) {
         if (!UrlAndFormatUtils.isSafeWebUrl(mediaUrl) || UrlAndFormatUtils.isIgnoredAssetUrl(mediaUrl)) {
             return@withContext null
@@ -210,7 +211,7 @@ class MediaExtractorEngine(
         if (UrlAndFormatUtils.isHlsUrl(mediaUrl)) {
             val fetched = fetchTextWithFinalUrl(mediaUrl, sourcePageUrl, maxBytes = 512_000)
             if (fetched != null && fetched.body.contains("#EXTM3U")) {
-                val parsed = ManifestParsers.parseHlsPlaylist(fetched.body, fetched.finalUrl)
+                val parsed = ManifestParsers.parseHlsPlaylist(fetched.body, fetched.finalUrl, durationHint)
                 if (parsed.formats.isNotEmpty()) {
                     return@withContext DetectedMedia(
                         id = normalizedId,
@@ -293,11 +294,14 @@ class MediaExtractorEngine(
 
         val isAudio = ext in setOf("mp3", "m4a", "aac", "ogg", "opus", "wav", "flac") ||
             probe?.contentType?.startsWith("audio/", ignoreCase = true) == true
-        // Honest resolution label derived strictly from actual dimensions (never invents 1024p!)
-        val resLabel = if (isAudio) {
-            "Audio"
-        } else {
-            NetworkConnectivityHelper.formatResolutionLabel(widthHint, heightHint, ext)
+        // Honest resolution label derived strictly from actual dimensions or explicit HTML/URL quality markers
+        val resLabel = when {
+            isAudio -> "Audio"
+            widthHint > 0 || heightHint > 0 ->
+                NetworkConnectivityHelper.formatResolutionLabel(widthHint, heightHint, ext)
+            else -> ManifestParsers.detectExplicitResolutionFromText(labelHint)
+                ?: ManifestParsers.detectExplicitResolutionFromText(finalUrl)
+                ?: ext.uppercase(Locale.ROOT)
         }
         val mime = probe?.contentType?.takeIf { it.startsWith("video/") || it.startsWith("audio/") }
             ?: UrlAndFormatUtils.mimeTypeForExtension(ext)
@@ -406,6 +410,7 @@ class MediaExtractorEngine(
                         titleHint = hit.title,
                         thumbnailUrl = hit.thumbnailUrl,
                         source = DetectionSource.MANUAL_SCAN,
+                        labelHint = hit.resolutionLabel,
                     )?.let { inspected ->
                         merged[key] = inspected
                     }
@@ -414,7 +419,7 @@ class MediaExtractorEngine(
         }
 
         val isSpa = isProtectedSpaPlatform(targetUrl)
-        val resultList = merged.values.toList()
+        val resultList = groupQualityVariants(merged.values.toList())
         ExtractionResult(
             pageUrl = targetUrl,
             candidates = resultList,
@@ -491,6 +496,48 @@ class MediaExtractorEngine(
         "audio/ogg", "audio/opus" -> "ogg"
         "audio/wav" -> "wav"
         else -> ""
+    }
+
+    /**
+     * Groups multiple direct progressive video variants belonging to the same source video
+     * (e.g. clip_360p.mp4, clip_480p.mp4, clip_720p.mp4, clip_1080p.mp4) into one card
+     * ordered highest quality first, without inventing any qualities not exposed by the source.
+     */
+    internal fun groupQualityVariants(candidates: List<DetectedMedia>): List<DetectedMedia> {
+        if (candidates.size <= 1) return candidates
+        val grouped = LinkedHashMap<String, MutableList<DetectedMedia>>()
+        for (item in candidates) {
+            val isGroupableDirect = item.kind == MediaKind.VIDEO &&
+                !item.isDrmProtected &&
+                item.formats.isNotEmpty() &&
+                item.formats.all { !it.isHls && !it.isDash && !it.isAudioOnly }
+            val key = if (isGroupableDirect) {
+                ManifestParsers.normalizedQualityGroupKey(item.primaryUrl, item.sourcePageUrl)
+            } else {
+                "single_${UrlAndFormatUtils.normalizeDedupeKey(item.primaryUrl)}"
+            }
+            grouped.getOrPut(key) { mutableListOf() }.add(item)
+        }
+        return grouped.values.map { bucket ->
+            if (bucket.size == 1) {
+                bucket.first()
+            } else {
+                val base = bucket.first()
+                val mergedFormats = bucket
+                    .flatMap { it.formats }
+                    .distinctBy { UrlAndFormatUtils.normalizeDedupeKey(it.url) }
+                    .sortedWith(
+                        compareByDescending<MediaFormatOption> { ManifestParsers.parseHeight(it.resolutionLabel) }
+                            .thenByDescending { it.fileSizeBytes }
+                            .thenByDescending { it.bitrateBps }
+                    )
+                base.copy(
+                    primaryUrl = mergedFormats.first().url,
+                    formats = mergedFormats,
+                    note = "${mergedFormats.size} quality option(s) available",
+                )
+            }
+        }
     }
 
     companion object {

@@ -300,6 +300,12 @@ fun GalleryScreen(
                 IconButton(onClick = { selectedAlbum = null }) {
                     Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back to albums")
                 }
+            } else {
+                com.example.ui.components.KazisBrandLogo(
+                    size = 34.dp,
+                    cornerRadius = 9.dp,
+                    modifier = Modifier.padding(end = 10.dp),
+                )
             }
             Column(modifier = Modifier.weight(1f)) {
                 Text(

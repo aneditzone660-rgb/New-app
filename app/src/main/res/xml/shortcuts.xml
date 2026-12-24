@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="open_browser"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_browser_short"
+        android:shortcutLongLabel="@string/shortcut_browser_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.aistudio.kazistube.kzmdvq"
+            android:targetClass="com.example.MainActivity">
+            <extra android:name="open_tab" android:value="browser" />
+        </intent>
+    </shortcut>
+    <shortcut
+        android:shortcutId="open_downloads"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_downloads_short"
+        android:shortcutLongLabel="@string/shortcut_downloads_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.aistudio.kazistube.kzmdvq"
+            android:targetClass="com.example.MainActivity">
+            <extra android:name="open_downloads" android:value="true" />
+        </intent>
+    </shortcut>
+    <shortcut
+        android:shortcutId="open_gallery"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_gallery_short"
+        android:shortcutLongLabel="@string/shortcut_gallery_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.aistudio.kazistube.kzmdvq"
+            android:targetClass="com.example.MainActivity">
+            <extra android:name="open_tab" android:value="gallery" />
+        </intent>
+    </shortcut>
+</shortcuts>

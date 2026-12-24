@@ -1,10 +1,16 @@
 package com.example
 
 import android.Manifest
+import android.app.ActivityManager
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -90,13 +96,30 @@ class MainActivity : FragmentActivity() {
 
     private val viewModel: KazisTubeViewModel by viewModels()
 
+    private val screenOffReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                viewModel.onScreenLocked()
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        applyRecentAppsBranding()
+        runCatching {
+            registerReceiver(screenOffReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF))
+        }
         handleIncomingIntent(intent)
         setContent {
             KazisTubeRoot(viewModel = viewModel)
         }
+    }
+
+    override fun onDestroy() {
+        runCatching { unregisterReceiver(screenOffReceiver) }
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -105,8 +128,37 @@ class MainActivity : FragmentActivity() {
         handleIncomingIntent(intent)
     }
 
+    private fun applyRecentAppsBranding() {
+        runCatching {
+            val brandColor = ContextCompat.getColor(this, R.color.ic_launcher_bg)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                setTaskDescription(
+                    ActivityManager.TaskDescription.Builder()
+                        .setLabel(getString(R.string.app_name))
+                        .setPrimaryColor(brandColor)
+                        .build()
+                )
+            } else {
+                val icon = BitmapFactory.decodeResource(resources, R.mipmap.ic_launcher)
+                @Suppress("DEPRECATION")
+                setTaskDescription(ActivityManager.TaskDescription(getString(R.string.app_name), icon, brandColor))
+            }
+        }
+    }
+
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
+        // Security: external intents and shortcuts can NEVER open or bypass Adult Mode
+        when (intent.getStringExtra("open_tab")) {
+            "browser" -> {
+                viewModel.selectTab(MainNavTab.BROWSER)
+                return
+            }
+            "gallery" -> {
+                viewModel.selectTab(MainNavTab.GALLERY)
+                return
+            }
+        }
         if (intent.getBooleanExtra(DownloadForegroundService.EXTRA_OPEN_DOWNLOADS, false)) {
             viewModel.selectTab(MainNavTab.DOWNLOADS)
             val openId = intent.getLongExtra(DownloadForegroundService.EXTRA_OPEN_DOWNLOAD_ID, 0L)
@@ -169,10 +221,32 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
     val galleryFavoriteUris by viewModel.galleryFavoriteUris.collectAsStateWithLifecycle()
     val vaultItems by viewModel.vaultItems.collectAsStateWithLifecycle()
     val isVaultUnlocked by viewModel.isVaultUnlocked.collectAsStateWithLifecycle()
-    val isVaultImporting by viewModel.isVaultImporting.collectAsStateWithLifecycle()
+    val isAdultModeUnlocked by viewModel.isAdultModeUnlocked.collectAsStateWithLifecycle()
+    val vaultImportState by viewModel.vaultImportState.collectAsStateWithLifecycle()
     val galleryRefreshKey by viewModel.galleryRefreshKey.collectAsStateWithLifecycle()
     val savedFolders by viewModel.savedFolders.collectAsStateWithLifecycle()
     val storageStats by viewModel.storageStats.collectAsStateWithLifecycle()
+
+    // Apply FLAG_SECURE whenever sensitive screens (Adult Mode or Private Store) are open
+    DisposableEffect(activeOverlay) {
+        val window = (context as? FragmentActivity)?.window
+        val secureNeeded = activeOverlay == ActiveOverlay.ADULT_MODE || activeOverlay == ActiveOverlay.PRIVATE_STORE
+        if (secureNeeded) {
+            window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+        onDispose {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
+    // Brief branded splash screen using the official KazisTube logo
+    var showSplash by remember { mutableStateOf(true) }
+    LaunchedEffect(Unit) {
+        kotlinx.coroutines.delay(650L)
+        showSplash = false
+    }
 
     val selectedCategory by viewModel.selectedCategory.collectAsStateWithLifecycle()
     val discoveryVideos by viewModel.discoveryVideos.collectAsStateWithLifecycle()
@@ -220,6 +294,30 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
     val showBottomBar = activeOverlay == ActiveOverlay.NONE
 
     KazisTubeTheme(themeMode = themeMode) {
+        if (showSplash) {
+            androidx.compose.foundation.layout.Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(32.dp),
+                horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally,
+                verticalArrangement = androidx.compose.foundation.layout.Arrangement.Center,
+            ) {
+                com.example.ui.components.KazisBrandLogo(size = 104.dp, cornerRadius = 26.dp)
+                androidx.compose.foundation.layout.Spacer(Modifier.padding(top = 18.dp))
+                Text(
+                    text = "KazisTube",
+                    style = MaterialTheme.typography.headlineLarge,
+                    color = MaterialTheme.colorScheme.onBackground,
+                )
+                Text(
+                    text = "by KazisMods",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            return@KazisTubeTheme
+        }
+
         // Full-screen Media3 ExoPlayer overlay (Watch-before-Download & local playback)
         activePlayerRequest?.let { req ->
             KazisMediaPlayerScreen(
@@ -309,14 +407,18 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
                                 vaultCrypto = viewModel.vaultCrypto,
                                 items = vaultItems,
                                 isUnlocked = isVaultUnlocked,
-                                isImporting = isVaultImporting,
+                                importState = vaultImportState,
                                 biometricEnabled = settings.biometricEnabled,
                                 onUnlockSuccess = viewModel::unlockVault,
                                 onLockVault = viewModel::lockVault,
                                 onBeforeSystemPicker = viewModel::suppressAutoLockForSystemPicker,
-                                onImportUri = viewModel::importVaultFile,
+                                onImportFiles = viewModel::importVaultFiles,
+                                onImportFolder = viewModel::importVaultFolder,
+                                onCancelImport = viewModel::cancelVaultImport,
+                                onDismissImportSummary = viewModel::dismissVaultImportSummary,
+                                onConfirmDeleteMoveOriginals = viewModel::confirmDeleteMoveOriginals,
+                                onKeepMoveOriginals = viewModel::keepMoveOriginals,
                                 onExportUri = viewModel::exportVaultFile,
-                                onImportCompleted = viewModel::onVaultItemImported,
                                 onRenameItem = viewModel::renameVaultItem,
                                 onDeleteItem = viewModel::deleteVaultItem,
                                 onUserActivity = viewModel::recordVaultActivity,
@@ -341,6 +443,16 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
 
                             ActiveOverlay.ABOUT -> AboutScreen(
                                 onBack = viewModel::closeOverlay,
+                                onOpenRestrictedGate = { viewModel.openOverlay(ActiveOverlay.ADULT_MODE) },
+                            )
+
+                            ActiveOverlay.ADULT_MODE -> com.example.ui.screens.AdultModeScreen(
+                                security = viewModel.adultSecurity,
+                                isolatedStore = viewModel.adultStore,
+                                isUnlocked = isAdultModeUnlocked,
+                                onAuthenticated = viewModel::unlockAdultMode,
+                                onLockAndClose = { viewModel.closeOverlay() },
+                                onShowMessage = viewModel::emitMessage,
                             )
 
                             ActiveOverlay.NONE -> when (selectedTab) {

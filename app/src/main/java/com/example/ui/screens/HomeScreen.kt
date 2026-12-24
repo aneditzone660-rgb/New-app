@@ -198,26 +198,14 @@ fun HomeScreen(
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(40.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(
-                                    Brush.linearGradient(
-                                        listOf(Color(0xFF7C3AED), Color(0xFF4F46E5))
-                                    )
-                                ),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                Icons.Rounded.PlayArrow,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(24.dp),
-                            )
-                        }
+                        com.example.ui.components.KazisBrandLogo(
+                            size = 42.dp,
+                            cornerRadius = 12.dp,
+                            contentDescription = "KazisTube official logo",
+                            modifier = Modifier.testTag("home_header_logo"),
+                        )
                         Column {
                             Text(
                                 text = "KazisTube",

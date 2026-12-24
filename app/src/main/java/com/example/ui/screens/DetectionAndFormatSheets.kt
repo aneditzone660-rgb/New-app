@@ -239,7 +239,10 @@ fun DetectionResultsSheet(
                             .take(4)
                             .joinToString(", ")
                         val canDirectlyDownload = !media.isDrmProtected &&
-                            media.formats.any { !it.isDrmProtected && !(it.isDash && it.requiresMuxing) }
+                            media.formats.any { fmt ->
+                                !fmt.isDrmProtected &&
+                                    !(fmt.requiresMuxing && (fmt.audioStreamUrl.isBlank() || fmt.isHls))
+                            }
 
                         Surface(
                             shape = MaterialTheme.shapes.medium,
@@ -546,7 +549,9 @@ fun FormatSelectionSheet(
                                 Text(
                                     text = buildString {
                                         if (format.fileSizeBytes > 0) {
+                                            if (format.isEstimatedSize) append("~")
                                             append(UrlAndFormatUtils.formatBytes(format.fileSizeBytes))
+                                            if (format.isEstimatedSize) append(" est.")
                                             append(" • ")
                                         }
                                         if (format.codecs.isNotBlank()) {
@@ -630,14 +635,16 @@ fun FormatSelectionSheet(
                 }
             }
 
-            val canDownload = selectedFormat != null &&
-                selectedFormat?.isDrmProtected == false &&
-                !(selectedFormat?.isDash == true && selectedFormat?.requiresMuxing == true)
+            val fmt = selectedFormat
+            val needsUnavailableMux = fmt != null && fmt.requiresMuxing && (fmt.audioStreamUrl.isBlank() || fmt.isHls)
+            val canDownload = fmt != null &&
+                !fmt.isDrmProtected &&
+                !needsUnavailableMux
 
             Button(
                 onClick = {
-                    selectedFormat?.let { fmt ->
-                        onStartDownload(fmt, fileName, location)
+                    fmt?.let { chosen ->
+                        onStartDownload(chosen, fileName, location)
                     }
                 },
                 enabled = canDownload,
@@ -651,8 +658,9 @@ fun FormatSelectionSheet(
                 Spacer(Modifier.width(8.dp))
                 Text(
                     when {
-                        selectedFormat?.isDrmProtected == true -> "Protected (Cannot Download)"
-                        selectedFormat?.isDash == true && selectedFormat?.requiresMuxing == true -> "Requires Muxing Backend"
+                        fmt?.isDrmProtected == true -> "Protected (Cannot Download)"
+                        needsUnavailableMux -> "Requires Muxing Backend"
+                        fmt?.audioStreamUrl?.isNotBlank() == true -> "Download & Merge MP4"
                         else -> "Confirm Download"
                     }
                 )

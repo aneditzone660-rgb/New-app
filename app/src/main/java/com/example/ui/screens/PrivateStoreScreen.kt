@@ -1,13 +1,14 @@
 package com.example.ui.screens
 
+import android.graphics.Bitmap
 import android.net.Uri
-import android.provider.DocumentsContract
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -31,8 +32,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AudioFile
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.DriveFileMove
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Image
@@ -40,15 +45,19 @@ import androidx.compose.material.icons.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Outbox
+import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.VideoFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.PrimaryScrollableTabRow
@@ -56,11 +65,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -69,6 +80,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.KeyboardType
@@ -79,6 +92,7 @@ import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import com.example.data.db.VaultCategory
 import com.example.data.db.VaultItemEntity
+import com.example.ui.VaultImportState
 import com.example.ui.components.ConfirmDeleteDialog
 import com.example.ui.components.KazisBadgePill
 import com.example.ui.components.KazisEmptyState
@@ -95,19 +109,24 @@ import java.util.Locale
 
 private val VAULT_TABS = listOf("All Files", "Photos", "Videos", "Audio", "Documents")
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PrivateStoreScreen(
     vaultCrypto: VaultCryptoManager,
     items: List<VaultItemEntity>,
     isUnlocked: Boolean,
-    isImporting: Boolean,
+    importState: VaultImportState,
     biometricEnabled: Boolean,
     onUnlockSuccess: () -> Unit,
     onLockVault: () -> Unit,
     onBeforeSystemPicker: () -> Unit,
-    onImportUri: (Uri) -> Unit,
+    onImportFiles: (List<Uri>, Boolean) -> Unit,
+    onImportFolder: (Uri, Boolean) -> Unit,
+    onCancelImport: () -> Unit,
+    onDismissImportSummary: () -> Unit,
+    onConfirmDeleteMoveOriginals: () -> Unit,
+    onKeepMoveOriginals: () -> Unit,
     onExportUri: (VaultItemEntity, Uri) -> Unit,
-    onImportCompleted: (VaultItemEntity) -> Unit,
     onRenameItem: (Long, String) -> Unit,
     onDeleteItem: (VaultItemEntity) -> Unit,
     onUserActivity: () -> Unit,
@@ -116,7 +135,6 @@ fun PrivateStoreScreen(
     modifier: Modifier = Modifier,
 ) {
     BackHandler(onBack = onBack)
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     if (!isUnlocked) {
@@ -133,8 +151,9 @@ fun PrivateStoreScreen(
     var selectedTab by remember { mutableIntStateOf(0) }
     var searchQuery by remember { mutableStateOf("") }
     var showSearch by remember { mutableStateOf(false) }
+    var showImportOptions by remember { mutableStateOf(false) }
+    var pendingMoveMode by remember { mutableStateOf(false) }
 
-    var pendingOriginalDeleteUri by remember { mutableStateOf<Uri?>(null) }
     var previewItem by remember { mutableStateOf<VaultItemEntity?>(null) }
     var previewDecryptedFile by remember { mutableStateOf<File?>(null) }
     var renameTarget by remember { mutableStateOf<VaultItemEntity?>(null) }
@@ -142,12 +161,29 @@ fun PrivateStoreScreen(
     var exportWarningTarget by remember { mutableStateOf<VaultItemEntity?>(null) }
     var exportPendingItem by remember { mutableStateOf<VaultItemEntity?>(null) }
 
-    val importPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        if (uri != null) {
+    // In-memory decrypted thumbnails cache — strictly cleared whenever Private Store locks or closes
+    val thumbnailCache = remember { mutableStateMapOf<Long, Bitmap?>() }
+    DisposableEffect(Unit) {
+        onDispose {
+            thumbnailCache.clear()
+        }
+    }
+
+    val multiFilePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
             onUserActivity()
-            onImportUri(uri)
+            onImportFiles(uris, pendingMoveMode)
+        }
+    }
+
+    val folderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+    ) { treeUri ->
+        if (treeUri != null) {
+            onUserActivity()
+            onImportFolder(treeUri, pendingMoveMode)
         }
     }
 
@@ -161,21 +197,31 @@ fun PrivateStoreScreen(
         }
     }
 
-    fun launchImportPicker() {
+    fun launchMultiFileImport(moveMode: Boolean) {
+        pendingMoveMode = moveMode
+        showImportOptions = false
         onBeforeSystemPicker()
-        importPicker.launch(arrayOf("*/*"))
+        multiFilePicker.launch(arrayOf("*/*"))
+    }
+
+    fun launchFolderImport(moveMode: Boolean) {
+        pendingMoveMode = moveMode
+        showImportOptions = false
+        onBeforeSystemPicker()
+        folderPicker.launch(null)
     }
 
     // In-vault preview viewer (decrypts strictly to cacheDir/vault_view_tmp/ and wipes on close)
     if (previewItem != null && previewDecryptedFile != null) {
         val currentItem = previewItem!!
         val file = previewDecryptedFile!!
-        BackHandler {
-            file.delete()
+        val closePreview = {
+            runCatching { file.delete() }
             vaultCrypto.wipeTempViewCache()
             previewItem = null
             previewDecryptedFile = null
         }
+        BackHandler(onBack = closePreview)
         DisposableEffect(file) {
             onDispose {
                 runCatching { file.delete() }
@@ -212,15 +258,11 @@ fun PrivateStoreScreen(
                     .align(Alignment.TopCenter),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                IconButton(onClick = {
-                    file.delete()
-                    vaultCrypto.wipeTempViewCache()
-                    previewItem = null
-                    previewDecryptedFile = null
-                }) {
+                IconButton(onClick = closePreview) {
                     Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Close preview", tint = Color.White)
                 }
                 if (currentItem.categoryEnum == VaultCategory.VIDEO || currentItem.categoryEnum == VaultCategory.AUDIO) {
+                    // Respect explicit requirement: never show filename/title in video player header
                     Spacer(Modifier.weight(1f))
                 } else {
                     Text(
@@ -244,11 +286,22 @@ fun PrivateStoreScreen(
             1 -> items.filter { it.categoryEnum == VaultCategory.PHOTO }
             2 -> items.filter { it.categoryEnum == VaultCategory.VIDEO }
             3 -> items.filter { it.categoryEnum == VaultCategory.AUDIO }
-            4 -> items.filter { it.categoryEnum == VaultCategory.DOCUMENT }
+            // Include OTHER under Documents so no encrypted file is ever hidden
+            4 -> items.filter { it.categoryEnum == VaultCategory.DOCUMENT || it.categoryEnum == VaultCategory.OTHER }
             else -> items
         }
         val q = searchQuery.trim().lowercase(Locale.ROOT)
         if (q.isEmpty()) byCat else byCat.filter { it.displayName.lowercase(Locale.ROOT).contains(q) }
+    }
+
+    val countsByTab = remember(items) {
+        listOf(
+            items.size,
+            items.count { it.categoryEnum == VaultCategory.PHOTO },
+            items.count { it.categoryEnum == VaultCategory.VIDEO },
+            items.count { it.categoryEnum == VaultCategory.AUDIO },
+            items.count { it.categoryEnum == VaultCategory.DOCUMENT || it.categoryEnum == VaultCategory.OTHER },
+        )
     }
 
     Column(modifier = modifier.fillMaxSize()) {
@@ -261,19 +314,25 @@ fun PrivateStoreScreen(
             IconButton(onClick = onBack) {
                 Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
             }
+            com.example.ui.components.KazisBrandLogo(
+                size = 32.dp,
+                cornerRadius = 8.dp,
+                modifier = Modifier.padding(end = 10.dp),
+            )
             Column(modifier = Modifier.weight(1f)) {
                 Text("Private Store", style = MaterialTheme.typography.headlineSmall)
                 Text(
                     "${items.size} encrypted file(s) • Isolated from Gallery",
                     style = MaterialTheme.typography.bodySmall,
                     color = EmeraldSuccess,
+                    modifier = Modifier.testTag("vault_file_count"),
                 )
             }
             IconButton(onClick = { showSearch = !showSearch }) {
                 Icon(Icons.Rounded.Search, contentDescription = "Search vault")
             }
             IconButton(
-                onClick = { launchImportPicker() },
+                onClick = { showImportOptions = true },
                 modifier = Modifier.testTag("vault_add_files_button"),
             ) {
                 Icon(Icons.Rounded.Add, contentDescription = "Add encrypted files", tint = MaterialTheme.colorScheme.primary)
@@ -301,34 +360,98 @@ fun PrivateStoreScreen(
 
         PrimaryScrollableTabRow(selectedTabIndex = selectedTab, edgePadding = 12.dp) {
             VAULT_TABS.forEachIndexed { idx, label ->
+                val count = countsByTab.getOrElse(idx) { 0 }
                 Tab(
                     selected = selectedTab == idx,
                     onClick = { selectedTab = idx },
-                    text = { Text(label) },
+                    text = { Text(if (count > 0) "$label ($count)" else label) },
                 )
             }
         }
 
-        if (isImporting) {
-            Row(
+        // Real-time progress card (with file count, succeeded/failed counters, and cancel button)
+        if (importState.isImporting) {
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+                    .testTag("vault_import_progress"),
             ) {
-                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                Text("Encrypting file with Android Keystore AES-256-GCM…", style = MaterialTheme.typography.bodySmall)
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (importState.totalCount > 0) {
+                                    "Encrypting ${importState.currentIndex}/${importState.totalCount} (${importState.currentPercent}%)"
+                                } else {
+                                    "Preparing files…"
+                                },
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                            Text(
+                                text = importState.currentFileName,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        TextButton(onClick = onCancelImport) {
+                            Text("Cancel")
+                        }
+                    }
+                    LinearProgressIndicator(
+                        progress = {
+                            if (importState.totalCount > 0) {
+                                ((importState.currentIndex - 1) + (importState.currentPercent / 100f)) / importState.totalCount.toFloat()
+                            } else 0f
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text(
+                        text = "${importState.succeededCount} saved • ${importState.failedCount} failed",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        } else if (!importState.finishedSummary.isNullOrBlank()) {
+            Surface(
+                shape = MaterialTheme.shapes.small,
+                color = if (importState.failedCount > 0) MaterialTheme.colorScheme.errorContainer
+                else EmeraldContainer,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = importState.finishedSummary,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (importState.failedCount > 0) MaterialTheme.colorScheme.onErrorContainer else EmeraldSuccess,
+                        modifier = Modifier.weight(1f),
+                    )
+                    IconButton(onClick = onDismissImportSummary) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Dismiss summary", modifier = Modifier.size(18.dp))
+                    }
+                }
             }
         }
 
         if (filtered.isEmpty()) {
             KazisEmptyState(
                 icon = Icons.Rounded.Security,
-                title = "Private Store is empty",
-                body = "Tap + to import photos, videos, audio, or documents. Files are AES-256-GCM encrypted in app-private storage and never indexed by MediaStore.",
+                title = if (items.isEmpty()) "Private Store is empty" else "No files in this category",
+                body = "Tap + to Copy or Move photos, videos, audio, PDFs, or folders. Files are AES-256-GCM encrypted in app-private storage and never indexed by MediaStore.",
                 actionLabel = "Add Files",
-                onAction = { launchImportPicker() },
+                onAction = { showImportOptions = true },
             )
         } else {
             LazyColumn(
@@ -336,102 +459,110 @@ fun PrivateStoreScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 items(filtered, key = { it.id }) { item ->
-                    Surface(
-                        shape = MaterialTheme.shapes.medium,
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(MaterialTheme.shapes.medium)
-                            .clickable {
-                                onUserActivity()
-                                scope.launch {
-                                    vaultCrypto.decryptToTempPreview(item)
-                                        .onSuccess { decrypted ->
-                                            previewItem = item
-                                            previewDecryptedFile = decrypted
-                                        }
-                                        .onFailure { onShowMessage(it.message ?: "Could not decrypt file") }
-                                }
-                            },
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(44.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(MaterialTheme.colorScheme.primaryContainer),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    imageVector = when (item.categoryEnum) {
-                                        VaultCategory.PHOTO -> Icons.Rounded.Image
-                                        VaultCategory.VIDEO -> Icons.Rounded.VideoFile
-                                        VaultCategory.AUDIO -> Icons.Rounded.AudioFile
-                                        VaultCategory.DOCUMENT -> Icons.Rounded.Description
-                                        VaultCategory.OTHER -> Icons.Rounded.InsertDriveFile
-                                    },
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                )
+                    VaultItemRow(
+                        item = item,
+                        vaultCrypto = vaultCrypto,
+                        cachedThumb = thumbnailCache[item.id],
+                        thumbLoaded = thumbnailCache.containsKey(item.id),
+                        onThumbLoaded = { bmp -> thumbnailCache[item.id] = bmp },
+                        onOpen = {
+                            onUserActivity()
+                            scope.launch {
+                                vaultCrypto.decryptToTempPreview(item)
+                                    .onSuccess { decrypted ->
+                                        previewItem = item
+                                        previewDecryptedFile = decrypted
+                                    }
+                                    .onFailure { onShowMessage(it.message ?: "Could not decrypt file") }
                             }
-                            Spacer(Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(item.displayName, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(
-                                    "${item.categoryEnum.label} • ${UrlAndFormatUtils.formatBytes(item.sizeBytes)} • Encrypted",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            IconButton(onClick = { renameTarget = item }) {
-                                Icon(Icons.Rounded.Edit, contentDescription = "Rename")
-                            }
-                            IconButton(onClick = { exportWarningTarget = item }) {
-                                Icon(Icons.Rounded.Outbox, contentDescription = "Export")
-                            }
-                            IconButton(onClick = { deleteTarget = item }) {
-                                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete", tint = RoseError)
-                            }
-                        }
-                    }
+                        },
+                        onRename = { renameTarget = item },
+                        onExport = { exportWarningTarget = item },
+                        onDelete = { deleteTarget = item },
+                    )
                 }
             }
         }
     }
 
+    // Copy vs Move & Files vs Folder Import Sheet
+    if (showImportOptions) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showImportOptions = false },
+            sheetState = sheetState,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text("Add to Private Store", style = MaterialTheme.typography.headlineSmall)
+                Text(
+                    "Choose Copy to keep originals or Move to delete originals only after verified encryption & confirmation.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(4.dp))
+                ImportOptionRow(
+                    icon = Icons.Rounded.ContentCopy,
+                    title = "Copy Files to Private Store",
+                    subtitle = "Select one or multiple photos, videos, audio, or PDFs. Originals stay untouched.",
+                    onClick = { launchMultiFileImport(moveMode = false) },
+                    testTag = "vault_copy_files_option",
+                )
+                ImportOptionRow(
+                    icon = Icons.Rounded.CreateNewFolder,
+                    title = "Copy Folder to Private Store",
+                    subtitle = "Import readable files from a chosen folder. Originals stay untouched.",
+                    onClick = { launchFolderImport(moveMode = false) },
+                    testTag = "vault_copy_folder_option",
+                )
+                ImportOptionRow(
+                    icon = Icons.Rounded.DriveFileMove,
+                    title = "Move Files to Private Store",
+                    subtitle = "Encrypts & verifies first, then asks confirmation before deleting originals.",
+                    accent = RoseError,
+                    onClick = { launchMultiFileImport(moveMode = true) },
+                    testTag = "vault_move_files_option",
+                )
+                ImportOptionRow(
+                    icon = Icons.Rounded.DriveFileMove,
+                    title = "Move Folder to Private Store",
+                    subtitle = "Encrypts folder contents first, then asks confirmation before deleting originals.",
+                    accent = RoseError,
+                    onClick = { launchFolderImport(moveMode = true) },
+                    testTag = "vault_move_folder_option",
+                )
+            }
+        }
+    }
+
     // Explicit Keep / Delete Original prompt (NEVER auto-delete original user files)
-    pendingOriginalDeleteUri?.let { originalUri ->
+    if (importState.pendingDeleteUris.isNotEmpty()) {
         AlertDialog(
-            onDismissRequest = { pendingOriginalDeleteUri = null },
+            onDismissRequest = onKeepMoveOriginals,
             icon = { Icon(Icons.Rounded.Security, contentDescription = null, tint = EmeraldSuccess) },
-            title = { Text("Keep or Delete Original?") },
+            title = { Text("Delete Original File(s)?") },
             text = {
                 Text(
-                    "Your file was encrypted and verified inside Private Store. Do you want to keep the original copy in shared storage or delete it?",
+                    "${importState.pendingDeleteUris.size} file(s) were encrypted, verified with AES-256-GCM, and saved in Private Store. Do you want to delete the original copies or keep them?",
                     style = MaterialTheme.typography.bodyMedium,
                 )
             },
             confirmButton = {
-                TextButton(onClick = {
-                    val deleted = runCatching {
-                        DocumentsContract.deleteDocument(context.contentResolver, originalUri)
-                    }.getOrDefault(false)
-                    onShowMessage(
-                        if (deleted) "Original file removed"
-                        else "Original file could not be deleted automatically by this provider. You can delete it manually."
-                    )
-                    pendingOriginalDeleteUri = null
-                }) {
-                    Text("Delete Original", color = RoseError)
+                TextButton(
+                    onClick = onConfirmDeleteMoveOriginals,
+                    modifier = Modifier.testTag("vault_confirm_delete_originals"),
+                ) {
+                    Text("Delete Originals", color = RoseError)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { pendingOriginalDeleteUri = null }) {
-                    Text("Keep Original")
+                TextButton(onClick = onKeepMoveOriginals) {
+                    Text("Keep Originals")
                 }
             },
         )
@@ -488,6 +619,137 @@ fun PrivateStoreScreen(
             },
             onDismiss = { deleteTarget = null },
         )
+    }
+}
+
+@Composable
+private fun ImportOptionRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    subtitle: String,
+    accent: Color = MaterialTheme.colorScheme.primary,
+    onClick: () -> Unit,
+    testTag: String,
+) {
+    Surface(
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(MaterialTheme.shapes.medium)
+            .clickable(onClick = onClick)
+            .testTag(testTag),
+    ) {
+        Row(
+            modifier = Modifier.padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(accent.copy(alpha = 0.14f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(icon, contentDescription = null, tint = accent)
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.titleSmall)
+                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+}
+
+@Composable
+private fun VaultItemRow(
+    item: VaultItemEntity,
+    vaultCrypto: VaultCryptoManager,
+    cachedThumb: Bitmap?,
+    thumbLoaded: Boolean,
+    onThumbLoaded: (Bitmap?) -> Unit,
+    onOpen: () -> Unit,
+    onRename: () -> Unit,
+    onExport: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val needsThumb = item.categoryEnum == VaultCategory.PHOTO || item.categoryEnum == VaultCategory.VIDEO
+    LaunchedEffect(item.id, item.encryptedFileName) {
+        if (needsThumb && !thumbLoaded) {
+            onThumbLoaded(vaultCrypto.decryptThumbnailBitmap(item))
+        }
+    }
+
+    Surface(
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(MaterialTheme.shapes.medium)
+            .clickable(onClick = onOpen),
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(MaterialTheme.colorScheme.primaryContainer),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (cachedThumb != null) {
+                    Image(
+                        bitmap = cachedThumb.asImageBitmap(),
+                        contentDescription = item.displayName,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    if (item.categoryEnum == VaultCategory.VIDEO) {
+                        Icon(
+                            Icons.Rounded.PlayCircle,
+                            contentDescription = null,
+                            tint = Color.White.copy(alpha = 0.9f),
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                } else {
+                    Icon(
+                        imageVector = when (item.categoryEnum) {
+                            VaultCategory.PHOTO -> Icons.Rounded.Image
+                            VaultCategory.VIDEO -> Icons.Rounded.VideoFile
+                            VaultCategory.AUDIO -> Icons.Rounded.AudioFile
+                            VaultCategory.DOCUMENT -> Icons.Rounded.Description
+                            VaultCategory.OTHER -> Icons.Rounded.InsertDriveFile
+                        },
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(item.displayName, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    "${item.categoryEnum.label} • ${UrlAndFormatUtils.formatBytes(item.sizeBytes)} • Encrypted",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            IconButton(onClick = onRename) {
+                Icon(Icons.Rounded.Edit, contentDescription = "Rename")
+            }
+            IconButton(onClick = onExport) {
+                Icon(Icons.Rounded.Outbox, contentDescription = "Export")
+            }
+            IconButton(onClick = onDelete) {
+                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete", tint = RoseError)
+            }
+        }
     }
 }
 
@@ -561,18 +823,25 @@ private fun VaultLockedView(
         Spacer(Modifier.weight(1f))
 
         Box(
-            modifier = Modifier
-                .size(84.dp)
-                .clip(CircleShape)
-                .background(MaterialTheme.colorScheme.primaryContainer),
+            modifier = Modifier.size(88.dp),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(
-                imageVector = Icons.Rounded.Lock,
-                contentDescription = "Locked vault",
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(40.dp),
-            )
+            com.example.ui.components.KazisBrandLogo(size = 82.dp, cornerRadius = 22.dp)
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.primary),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Lock,
+                    contentDescription = "Locked vault",
+                    tint = Color.White,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
         }
         Spacer(Modifier.height(16.dp))
         Text(

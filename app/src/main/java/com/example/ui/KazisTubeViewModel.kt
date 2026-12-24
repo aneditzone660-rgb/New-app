@@ -34,6 +34,7 @@ import com.example.ui.theme.ThemeMode
 import com.example.util.NetworkConnectivityHelper
 import com.example.util.UrlAndFormatUtils
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -65,6 +66,7 @@ enum class ActiveOverlay {
     BOOKMARKS,
     HISTORY,
     ABOUT,
+    ADULT_MODE,
 }
 
 sealed class BackendTestState {
@@ -88,6 +90,20 @@ data class DecryptedDiscoveryKeys(
     val youtube: String = "",
 )
 
+data class VaultImportState(
+    val isImporting: Boolean = false,
+    val isMoveMode: Boolean = false,
+    val totalCount: Int = 0,
+    val currentIndex: Int = 0,
+    val currentFileName: String = "",
+    val currentPercent: Int = 0,
+    val succeededCount: Int = 0,
+    val failedCount: Int = 0,
+    val lastError: String? = null,
+    val finishedSummary: String? = null,
+    val pendingDeleteUris: List<Uri> = emptyList(),
+)
+
 class KazisTubeViewModel(application: Application) : AndroidViewModel(application) {
 
     private val app = application as KazisTubeApp
@@ -96,6 +112,11 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
     private val downloadManager = app.downloadManager
     private val discoveryService = app.discoveryService
     val vaultCrypto = app.vaultCrypto
+    val adultSecurity = app.adultSecurity
+    val adultStore = app.adultStore
+
+    private val _isAdultModeUnlocked = MutableStateFlow(false)
+    val isAdultModeUnlocked: StateFlow<Boolean> = _isAdultModeUnlocked.asStateFlow()
 
     val settings: StateFlow<AppSettingsEntity> = repository.settings.stateIn(
         scope = viewModelScope,
@@ -232,8 +253,12 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
     // Private Store Lock State
     private val _isVaultUnlocked = MutableStateFlow(false)
     val isVaultUnlocked: StateFlow<Boolean> = _isVaultUnlocked.asStateFlow()
-    private val _isVaultImporting = MutableStateFlow(false)
-    val isVaultImporting: StateFlow<Boolean> = _isVaultImporting.asStateFlow()
+    private val _vaultImportState = MutableStateFlow(VaultImportState())
+    val vaultImportState: StateFlow<VaultImportState> = _vaultImportState.asStateFlow()
+    val isVaultImporting: StateFlow<Boolean> = _vaultImportState
+        .map { it.isImporting }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+    private var vaultImportJob: Job? = null
     private var lastVaultActivityMs: Long = 0L
     private var suppressAutoLockForPicker: Boolean = false
 
@@ -289,6 +314,9 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
 
     // Navigation
     fun selectTab(tab: MainNavTab) {
+        if (_activeOverlay.value == ActiveOverlay.ADULT_MODE) {
+            lockAdultMode("NAV_AWAY_LOCK")
+        }
         _activeOverlay.value = ActiveOverlay.NONE
         _selectedTab.value = tab
         if (tab == MainNavTab.SETTINGS) {
@@ -300,12 +328,31 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
         if (overlay == ActiveOverlay.PRIVATE_STORE) {
             checkInactivityTimeout()
         }
+        if (overlay == ActiveOverlay.ADULT_MODE) {
+            // Never restore a stale unlocked Adult Mode session
+            _isAdultModeUnlocked.value = adultSecurity.isSessionValid()
+        } else if (_activeOverlay.value == ActiveOverlay.ADULT_MODE) {
+            lockAdultMode("NAV_AWAY_LOCK")
+        }
         _activeOverlay.value = overlay
+    }
+
+    fun unlockAdultMode() {
+        _isAdultModeUnlocked.value = adultSecurity.isSessionValid()
+    }
+
+    fun lockAdultMode(reason: String = "MANUAL_LOCK") {
+        adultSecurity.lockSession(reason)
+        adultStore.clearTempAndCache()
+        _isAdultModeUnlocked.value = false
     }
 
     fun closeOverlay() {
         if (_activeOverlay.value == ActiveOverlay.PRIVATE_STORE) {
             vaultCrypto.wipeTempViewCache()
+        }
+        if (_activeOverlay.value == ActiveOverlay.ADULT_MODE) {
+            lockAdultMode("OVERLAY_CLOSED")
         }
         _activeOverlay.value = ActiveOverlay.NONE
     }
@@ -971,6 +1018,11 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun onAppBackgrounded() {
+        // Adult Mode ALWAYS locks immediately when backgrounded (never suppressed by pickers)
+        lockAdultMode("APP_BACKGROUNDED")
+        if (_activeOverlay.value == ActiveOverlay.ADULT_MODE) {
+            _activeOverlay.value = ActiveOverlay.NONE
+        }
         if (suppressAutoLockForPicker) {
             // Do not lock the vault while the user is choosing files inside Android's SAF picker
             return
@@ -982,7 +1034,20 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun onScreenLocked() {
+        lockAdultMode("SCREEN_LOCKED")
+        if (_activeOverlay.value == ActiveOverlay.ADULT_MODE) {
+            _activeOverlay.value = ActiveOverlay.NONE
+        }
+        if (_isVaultUnlocked.value) {
+            lockVault()
+        }
+    }
+
     fun checkInactivityTimeout() {
+        if (_isAdultModeUnlocked.value && !adultSecurity.isSessionValid()) {
+            lockAdultMode("SESSION_TIMEOUT")
+        }
         if (suppressAutoLockForPicker) {
             suppressAutoLockForPicker = false
             recordVaultActivity()
@@ -998,20 +1063,161 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun importVaultFile(sourceUri: Uri) {
+        importVaultFiles(listOf(sourceUri), moveMode = false)
+    }
+
+    fun importVaultFolder(treeUri: Uri, moveMode: Boolean) {
         suppressAutoLockForPicker = false
         recordVaultActivity()
         viewModelScope.launch {
-            _isVaultImporting.value = true
-            val res = vaultCrypto.encryptAndImportFile(sourceUri)
-            _isVaultImporting.value = false
-            res.onSuccess { entity ->
-                repository.insertVaultItem(entity)
+            _vaultImportState.value = VaultImportState(
+                isImporting = true,
+                isMoveMode = moveMode,
+                currentFileName = "Scanning selected folder…",
+            )
+            val files = vaultCrypto.collectFilesFromTree(treeUri)
+            if (files.isEmpty()) {
+                _vaultImportState.value = VaultImportState(
+                    finishedSummary = "No readable files found in the selected folder.",
+                )
+                return@launch
+            }
+            importVaultFiles(files, moveMode = moveMode)
+        }
+    }
+
+    fun importVaultFiles(sourceUris: List<Uri>, moveMode: Boolean) {
+        suppressAutoLockForPicker = false
+        recordVaultActivity()
+        if (sourceUris.isEmpty()) return
+
+        vaultImportJob?.cancel()
+        vaultImportJob = viewModelScope.launch {
+            val total = sourceUris.size
+            var succeeded = 0
+            var failed = 0
+            var lastError: String? = null
+            val verifiedMoveOriginals = mutableListOf<Uri>()
+
+            _vaultImportState.value = VaultImportState(
+                isImporting = true,
+                isMoveMode = moveMode,
+                totalCount = total,
+                currentIndex = 1,
+                currentFileName = "Preparing…",
+            )
+
+            try {
+                for ((idx, uri) in sourceUris.withIndex()) {
+                    recordVaultActivity()
+                    val meta = withContext(Dispatchers.IO) { vaultCrypto.querySourceMeta(uri) }
+                    _vaultImportState.update {
+                        it.copy(
+                            isImporting = true,
+                            currentIndex = idx + 1,
+                            currentFileName = meta.displayName,
+                            currentPercent = 0,
+                        )
+                    }
+
+                    val res = vaultCrypto.encryptAndImportFile(uri) { copied, totalBytes ->
+                        val pct = if (totalBytes > 0L) ((copied * 100L) / totalBytes).toInt().coerceIn(0, 100) else 0
+                        _vaultImportState.update { st ->
+                            st.copy(currentPercent = pct)
+                        }
+                    }
+
+                    res.onSuccess { entity ->
+                        // Verify encrypted file exists on disk AND Room insert succeeds before counting success
+                        if (!vaultCrypto.isEncryptedFilePresent(entity)) {
+                            vaultCrypto.deleteEncryptedFile(entity)
+                            failed++
+                            lastError = "Encrypted file verification failed for ${entity.displayName}"
+                        } else {
+                            val rowId = runCatching { repository.insertVaultItem(entity) }.getOrDefault(0L)
+                            if (rowId > 0L) {
+                                succeeded++
+                                if (moveMode) verifiedMoveOriginals.add(uri)
+                            } else {
+                                vaultCrypto.deleteEncryptedFile(entity)
+                                failed++
+                                lastError = "Database registration failed for ${entity.displayName}"
+                            }
+                        }
+                    }.onFailure { err ->
+                        failed++
+                        lastError = err.message ?: "Failed to encrypt ${meta.displayName}"
+                    }
+
+                    _vaultImportState.update {
+                        it.copy(
+                            succeededCount = succeeded,
+                            failedCount = failed,
+                            lastError = lastError,
+                            currentPercent = 100,
+                        )
+                    }
+                }
+            } finally {
                 refreshStorageStats()
-                emitMessage("Encrypted & saved: ${entity.displayName}")
-            }.onFailure { err ->
-                emitMessage(err.message ?: "Could not encrypt & save file.")
+                val summary = buildString {
+                    append(if (moveMode) "Encrypted $succeeded/$total file(s)" else "Copied & encrypted $succeeded/$total file(s)")
+                    if (failed > 0) append(" • $failed failed")
+                    if (!lastError.isNullOrBlank() && failed > 0) append(": $lastError")
+                }
+                _vaultImportState.value = VaultImportState(
+                    isImporting = false,
+                    isMoveMode = moveMode,
+                    totalCount = total,
+                    currentIndex = total,
+                    succeededCount = succeeded,
+                    failedCount = failed,
+                    lastError = lastError,
+                    finishedSummary = summary,
+                    pendingDeleteUris = if (moveMode) verifiedMoveOriginals.toList() else emptyList(),
+                )
+                emitMessage(summary)
             }
         }
+    }
+
+    fun cancelVaultImport() {
+        vaultImportJob?.cancel()
+        vaultImportJob = null
+        _vaultImportState.update {
+            it.copy(
+                isImporting = false,
+                finishedSummary = "Import cancelled (${it.succeededCount} saved, ${it.failedCount} failed).",
+            )
+        }
+    }
+
+    fun dismissVaultImportSummary() {
+        _vaultImportState.update { it.copy(finishedSummary = null, lastError = null) }
+    }
+
+    fun confirmDeleteMoveOriginals() {
+        val uris = _vaultImportState.value.pendingDeleteUris
+        _vaultImportState.update { it.copy(pendingDeleteUris = emptyList()) }
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            var deleted = 0
+            var kept = 0
+            uris.forEach { uri ->
+                if (vaultCrypto.deleteOriginalDocument(uri)) deleted++ else kept++
+            }
+            val msg = when {
+                kept == 0 -> "Removed $deleted original file(s) after verified encryption."
+                deleted == 0 -> "Original file(s) could not be deleted automatically by this provider. Encrypted copies remain safe in Private Store."
+                else -> "Removed $deleted original(s); $kept could not be deleted by provider."
+            }
+            emitMessage(msg)
+        }
+    }
+
+    fun keepMoveOriginals() {
+        _vaultImportState.update { it.copy(pendingDeleteUris = emptyList()) }
+        emitMessage("Original file(s) kept. Encrypted copies saved in Private Store.")
     }
 
     fun exportVaultFile(item: VaultItemEntity, destUri: Uri) {
@@ -1097,7 +1303,12 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
         runCatching {
             WebStorage.getInstance().deleteAllData()
             vaultCrypto.wipeTempViewCache()
-            context.cacheDir?.listFiles()?.forEach { it.deleteRecursively() }
+            context.cacheDir?.listFiles()?.forEach { child ->
+                val name = child.name.lowercase()
+                if (!name.startsWith("webview") && !name.contains("chromium")) {
+                    child.deleteRecursively()
+                }
+            }
         }
         refreshStorageStats()
         emitMessage("Browser & temporary cache cleared")

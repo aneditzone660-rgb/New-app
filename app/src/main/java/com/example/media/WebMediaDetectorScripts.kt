@@ -197,91 +197,98 @@ object WebMediaDetectorScripts {
 
     val AUTO_OBSERVER_JS: String = """
         (function() {
-          if (window.__kazisMediaObserverInstalled) return;
-          window.__kazisMediaObserverInstalled = true;
-          var reported = {};
-          var adPattern = /(doubleclick|googlesyndication|googleadservices|imasdk\.googleapis|adservice|amazon-adsystem|exoclick|trafficjunky|juicyads|popads|taboola|outbrain|mgid|criteo|moatads|innovid|spotx|springserve|\/ads\/|\/ad\/|preroll|midroll|postroll|\/vast|vpaid|adserver|sponsor|tracking|telemetry|analytics|beacon|pixel)/i;
-          var adDomPattern = /(\bad\b|\bads\b|ad-|ads-|_ad_|advert|preroll|sponsor|promo|banner|overlay-ad|commercial|dfp|gpt-ad)/i;
+          try {
+            if (window.self !== window.top) return;
+            var loc = (window.location && window.location.protocol) || '';
+            if (loc !== 'http:' && loc !== 'https:') return;
+            if (window.__kazisMediaObserverInstalled) return;
+            window.__kazisMediaObserverInstalled = true;
+            var reported = {};
+            var adPattern = /(doubleclick|googlesyndication|googleadservices|imasdk\.googleapis|adservice|amazon-adsystem|exoclick|trafficjunky|juicyads|popads|taboola|outbrain|mgid|criteo|moatads|innovid|spotx|springserve|\/ads\/|\/ad\/|preroll|midroll|postroll|\/vast|vpaid|adserver|sponsor|tracking|telemetry|analytics|beacon|pixel)/i;
+            var adDomPattern = /(\bad\b|\bads\b|ad-|ads-|_ad_|advert|preroll|sponsor|promo|banner|overlay-ad|commercial|dfp|gpt-ad)/i;
 
-          function isAdElement(el) {
-            var node = el;
-            var depth = 0;
-            while (node && depth < 6) {
-              var cls = (node.className && typeof node.className === 'string') ? node.className : '';
-              var id = node.id || '';
-              if (adDomPattern.test(cls) || adDomPattern.test(id)) return true;
-              node = node.parentElement;
-              depth++;
+            function isAdElement(el) {
+              var node = el;
+              var depth = 0;
+              while (node && depth < 6) {
+                var cls = (node.className && typeof node.className === 'string') ? node.className : '';
+                var id = node.id || '';
+                if (adDomPattern.test(cls) || adDomPattern.test(id)) return true;
+                node = node.parentElement;
+                depth++;
+              }
+              var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: 0, height: 0 };
+              if (rect.width > 0 && rect.height > 0 && rect.width < 120 && rect.height < 80) return true;
+              if (el.loop && el.muted && !el.controls && isFinite(el.duration) && el.duration > 0 && el.duration < 10) return true;
+              return false;
             }
-            var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: 0, height: 0 };
-            if (rect.width > 0 && rect.height > 0 && rect.width < 120 && rect.height < 80) return true;
-            if (el.loop && el.muted && !el.controls && isFinite(el.duration) && el.duration > 0 && el.duration < 10) return true;
-            return false;
-          }
 
-          function reportMedia(url, kind, poster, width, height, duration) {
-            if (!window.KazisMediaBridge || !url) return;
-            if (url.indexOf('blob:') === 0) return;
-            if (url.indexOf('http://') !== 0 && url.indexOf('https://') !== 0) {
-              try { url = new URL(url, window.location.href).href; } catch(e) { return; }
+            function reportMedia(url, kind, poster, width, height, duration) {
+              if (!window.KazisMediaBridge || !url) return;
+              if (url.indexOf('blob:') === 0) return;
+              if (url.indexOf('http://') !== 0 && url.indexOf('https://') !== 0) {
+                try { url = new URL(url, window.location.href).href; } catch(e) { return; }
+              }
+              if (url.indexOf('http://') !== 0 && url.indexOf('https://') !== 0) return;
+              if (adPattern.test(url)) return;
+              var key = url.split('#')[0];
+              if (reported[key]) return;
+              reported[key] = true;
+              try {
+                window.KazisMediaBridge.onMediaCandidate(JSON.stringify({
+                  url: url,
+                  pageUrl: window.location.href,
+                  title: document.title || '',
+                  kind: kind || 'video',
+                  thumbnail: poster || '',
+                  width: width || 0,
+                  height: height || 0,
+                  duration: isFinite(duration) ? duration : 0
+                }));
+              } catch(e) {}
             }
-            if (url.indexOf('http://') !== 0 && url.indexOf('https://') !== 0) return;
-            if (adPattern.test(url)) return;
-            var key = url.split('#')[0];
-            if (reported[key]) return;
-            reported[key] = true;
-            try {
-              window.KazisMediaBridge.onMediaCandidate(JSON.stringify({
-                url: url,
-                pageUrl: window.location.href,
-                title: document.title || '',
-                kind: kind || 'video',
-                thumbnail: poster || '',
-                width: width || 0,
-                height: height || 0,
-                duration: isFinite(duration) ? duration : 0
-              }));
-            } catch(e) {}
-          }
 
-          function scanNode() {
-            var videos = document.querySelectorAll('video');
-            for (var i = 0; i < videos.length; i++) {
-              var v = videos[i];
-              if (isAdElement(v)) continue;
-              var src = v.currentSrc || v.src || '';
-              if (src) reportMedia(src, 'video', v.poster || '', v.videoWidth || 0, v.videoHeight || 0, v.duration || 0);
-              var sources = v.querySelectorAll('source');
-              for (var j = 0; j < sources.length; j++) {
-                if (sources[j].src) reportMedia(sources[j].src, 'video', v.poster || '', v.videoWidth || 0, v.videoHeight || 0, v.duration || 0);
+            function scanNode() {
+              var videos = document.querySelectorAll('video');
+              var maxVideos = Math.min(videos.length, 40);
+              for (var i = 0; i < maxVideos; i++) {
+                var v = videos[i];
+                if (isAdElement(v)) continue;
+                var src = v.currentSrc || v.src || '';
+                if (src) reportMedia(src, 'video', v.poster || '', v.videoWidth || 0, v.videoHeight || 0, v.duration || 0);
+                var sources = v.querySelectorAll('source');
+                for (var j = 0; j < Math.min(sources.length, 10); j++) {
+                  if (sources[j].src) reportMedia(sources[j].src, 'video', v.poster || '', v.videoWidth || 0, v.videoHeight || 0, v.duration || 0);
+                }
+              }
+              var audios = document.querySelectorAll('audio');
+              var maxAudios = Math.min(audios.length, 30);
+              for (var k = 0; k < maxAudios; k++) {
+                var a = audios[k];
+                if (isAdElement(a)) continue;
+                var asrc = a.currentSrc || a.src || '';
+                if (asrc) reportMedia(asrc, 'audio', '', 0, 0, a.duration || 0);
               }
             }
-            var audios = document.querySelectorAll('audio');
-            for (var k = 0; k < audios.length; k++) {
-              var a = audios[k];
-              if (isAdElement(a)) continue;
-              var asrc = a.currentSrc || a.src || '';
-              if (asrc) reportMedia(asrc, 'audio', '', 0, 0, a.duration || 0);
-            }
-          }
 
-          scanNode();
-          document.addEventListener('play', function(e) {
-            var t = e.target;
-            if (t && (t.tagName === 'VIDEO' || t.tagName === 'AUDIO') && !isAdElement(t)) {
-              var src = t.currentSrc || t.src || '';
-              if (src) reportMedia(src, t.tagName === 'AUDIO' ? 'audio' : 'video', t.poster || '', t.videoWidth || 0, t.videoHeight || 0, t.duration || 0);
-            }
-          }, true);
+            scanNode();
+            document.addEventListener('play', function(e) {
+              var t = e.target;
+              if (t && (t.tagName === 'VIDEO' || t.tagName === 'AUDIO') && !isAdElement(t)) {
+                var src = t.currentSrc || t.src || '';
+                if (src) reportMedia(src, t.tagName === 'AUDIO' ? 'audio' : 'video', t.poster || '', t.videoWidth || 0, t.videoHeight || 0, t.duration || 0);
+              }
+            }, true);
 
-          var timer = null;
-          var obs = new MutationObserver(function() {
-            if (timer) return;
-            timer = setTimeout(function() { timer = null; scanNode(); }, 700);
-          });
-          if (document.documentElement) {
-            obs.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
-          }
+            var timer = null;
+            var obs = new MutationObserver(function() {
+              if (timer) return;
+              timer = setTimeout(function() { timer = null; scanNode(); }, 1000);
+            });
+            if (document.body || document.documentElement) {
+              obs.observe(document.body || document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
+            }
+          } catch(e) {}
         })();
     """.trimIndent()
 }

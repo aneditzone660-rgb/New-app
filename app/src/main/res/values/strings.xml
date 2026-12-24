@@ -48,4 +48,10 @@
     <string name="settings_title">Settings</string>
     <string name="bookmarks_title">Bookmarks</string>
     <string name="history_title">Browsing History</string>
+    <string name="shortcut_browser_short">Browser</string>
+    <string name="shortcut_browser_long">Open KazisTube Browser</string>
+    <string name="shortcut_downloads_short">Downloads</string>
+    <string name="shortcut_downloads_long">View Downloads</string>
+    <string name="shortcut_gallery_short">Gallery</string>
+    <string name="shortcut_gallery_long">Open Media Gallery</string>
 </resources>

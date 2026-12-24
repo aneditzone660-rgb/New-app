@@ -698,12 +698,35 @@ fun SettingsScreen(
             // 10. About KazisTube
             item {
                 SettingsSectionCard(title = "About") {
-                    NavRowItem(
-                        title = "About KazisTube",
-                        subtitle = "KazisTube by KazisMods • v${BuildConfig.VERSION_NAME}",
-                        icon = Icons.Rounded.Info,
-                        onClick = onOpenAbout,
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable(onClick = onOpenAbout)
+                            .padding(vertical = 8.dp, horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        com.example.ui.components.KazisBrandLogo(
+                            size = 44.dp,
+                            cornerRadius = 11.dp,
+                            contentDescription = "KazisTube official logo",
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("About KazisTube", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                "KazisTube by KazisMods • v${BuildConfig.VERSION_NAME}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Icon(
+                            Icons.Rounded.Info,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
                 }
             }
 
@@ -874,9 +897,12 @@ private fun ToggleRow(
 @Composable
 fun AboutScreen(
     onBack: () -> Unit,
+    onOpenRestrictedGate: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     BackHandler(onBack = onBack)
+    var versionTapCount by remember { mutableStateOf(0) }
+    var lastTapMs by remember { mutableStateOf(0L) }
     Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         Column(modifier = Modifier.fillMaxSize().widthIn(max = 680.dp)) {
             SubScreenTopBar(title = "About KazisTube", onBack = onBack)
@@ -896,16 +922,32 @@ fun AboutScreen(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            Image(
-                                painter = painterResource(id = R.drawable.kazistube_icon_fg),
-                                contentDescription = "KazisTube emblem",
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .size(72.dp)
-                                    .clip(RoundedCornerShape(18.dp)),
+                            com.example.ui.components.KazisBrandLogo(
+                                size = 84.dp,
+                                cornerRadius = 22.dp,
+                                contentDescription = "KazisTube official logo",
                             )
                             Text("KazisTube", style = MaterialTheme.typography.headlineMedium)
-                            KazisBadgePill(text = "by KazisMods • v${BuildConfig.VERSION_NAME}")
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable {
+                                        val now = System.currentTimeMillis()
+                                        if (now - lastTapMs > 2500L) {
+                                            versionTapCount = 1
+                                        } else {
+                                            versionTapCount++
+                                        }
+                                        lastTapMs = now
+                                        if (versionTapCount >= 7) {
+                                            versionTapCount = 0
+                                            onOpenRestrictedGate?.invoke()
+                                        }
+                                    }
+                                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                            ) {
+                                KazisBadgePill(text = "by KazisMods • v${BuildConfig.VERSION_NAME}")
+                            }
                             Text(
                                 text = "Free video discovery, hardened multi-tab browser, automatic & manual media detection, resumable download manager, in-app Media Gallery, SAF File Manager, and encrypted Private Store.",
                                 style = MaterialTheme.typography.bodyMedium,

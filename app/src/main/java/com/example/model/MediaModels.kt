@@ -32,6 +32,8 @@ data class MediaFormatOption(
     val isDrmProtected: Boolean = false,
     val codecs: String = "",
     val note: String = "",
+    val audioStreamUrl: String = "",
+    val isEstimatedSize: Boolean = false,
 )
 
 data class DetectedMedia(
