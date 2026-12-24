@@ -46,7 +46,12 @@ class KazisTubeApp : Application(), ImageLoaderFactory {
         repository = KazisRepository(database, workspaceDatabase)
         extractorEngine = MediaExtractorEngine()
         vaultCrypto = VaultCryptoManager(this)
-        adultSecurity = com.kazistube.adultmode.security.AdultModeSecurityManager(this)
+        adultSecurity = com.kazistube.adultmode.security.AdultModeSecurityManager(
+            context = this,
+            emailOtpProvider = com.kazistube.adultmode.security.HttpEmailOtpProvider.createFromBaseUrl(
+                BuildConfig.ADULT_OTP_BASE_URL
+            ),
+        )
         adultStore = com.kazistube.adultmode.data.AdultIsolatedStore(adultSecurity)
         downloadManager = KazisDownloadManager(
             context = this,

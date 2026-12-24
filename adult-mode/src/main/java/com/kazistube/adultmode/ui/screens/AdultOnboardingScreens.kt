@@ -19,11 +19,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.CalendarMonth
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteForever
+import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
@@ -38,7 +41,9 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -52,6 +57,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -59,6 +65,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -69,6 +76,8 @@ import com.kazistube.adultmode.data.AdultEligibilityResult
 import com.kazistube.adultmode.data.AdultRegistrationDraft
 import com.kazistube.adultmode.data.AdultRegistrationOutcome
 import com.kazistube.adultmode.security.AdultModeSecurityManager
+import com.kazistube.adultmode.security.EmailOtpSendResult
+import com.kazistube.adultmode.security.EmailOtpVerifyResult
 import com.kazistube.adultmode.ui.AdultAmber
 import com.kazistube.adultmode.ui.AdultAmberContainer
 import com.kazistube.adultmode.ui.AdultEmerald
@@ -80,6 +89,7 @@ import com.kazistube.adultmode.ui.components.AdultConfirmDialog
 import com.kazistube.adultmode.ui.components.AdultPinField
 import com.kazistube.adultmode.ui.components.AdultTopBar
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.util.Calendar
 import java.util.Locale
 
@@ -158,13 +168,13 @@ internal fun AdultIntroScreen(
                     ) {
                         IntroFeatureRow(
                             icon = Icons.Rounded.Security,
-                            title = "Keystore AES-256-GCM Encryption",
-                            body = "Credentials and records use a dedicated Android Keystore key with salted PBKDF2 hashing.",
+                            title = "Simple Setup, Strong Encryption",
+                            body = "Register with Name, Date of Birth, Email + 6-digit OTP, and a private PIN protected by Keystore AES-256-GCM.",
                         )
                         IntroFeatureRow(
                             icon = Icons.Rounded.VerifiedUser,
-                            title = "Strict Eligibility (Fail-Closed)",
-                            body = "Self-declared birthdays or PINs alone cannot bypass age assurance. Access stays locked on supervised devices or without verified eligibility.",
+                            title = "Strict 18+ Eligibility Check",
+                            body = "Email verification alone does not prove legal adulthood. Access is granted only when all eligibility requirements are satisfied.",
                         )
                         IntroFeatureRow(
                             icon = Icons.Rounded.PrivacyTip,
@@ -222,21 +232,121 @@ private fun IntroFeatureRow(icon: ImageVector, title: String, body: String) {
 internal fun AdultRegistrationScreen(
     security: AdultModeSecurityManager,
     onActivated: () -> Unit,
-    onPendingAssurance: () -> Unit,
+    onEligibilityNotMet: (String) -> Unit,
     onBack: () -> Unit,
     onShowMessage: (String) -> Unit,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
     var fullName by remember { mutableStateOf("") }
-    var fatherName by remember { mutableStateOf("") }
     var dobIso by remember { mutableStateOf("") }
+    var email by remember { mutableStateOf("") }
+    var otpCode by remember { mutableStateOf("") }
     var pin by remember { mutableStateOf("") }
     var confirmPin by remember { mutableStateOf("") }
-    var consentChecked by remember { mutableStateOf(false) }
+    var confirmAdult18Plus by remember { mutableStateOf(false) }
+
+    var emailVerified by remember { mutableStateOf(false) }
+    var otpSent by remember { mutableStateOf(false) }
+    var isSendingOtp by remember { mutableStateOf(false) }
+    var isVerifyingOtp by remember { mutableStateOf(false) }
+    var otpCooldownSec by remember { mutableLongStateOf(security.getOtpResendCooldownSeconds()) }
+    var otpStatusMessage by remember { mutableStateOf<String?>(null) }
+    var otpStatusIsError by remember { mutableStateOf(false) }
+    var otpStatusRetryable by remember { mutableStateOf(true) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(otpCooldownSec) {
+        if (otpCooldownSec > 0L) {
+            delay(1000L)
+            otpCooldownSec = security.getOtpResendCooldownSeconds()
+        }
+    }
 
     val calculatedAge = remember(dobIso) {
         if (dobIso.isBlank()) null else AdultModeSecurityManager.calculateAgeYears(dobIso)
+    }
+
+    val triggerSendOtp: () -> Unit = {
+        if (!isSendingOtp && otpCooldownSec == 0L) {
+            isSendingOtp = true
+            otpStatusMessage = null
+            errorMessage = null
+            scope.launch {
+                val res = security.sendEmailOtp(email)
+                isSendingOtp = false
+                when (res) {
+                    is EmailOtpSendResult.Sent -> {
+                        otpSent = true
+                        otpStatusIsError = false
+                        otpStatusRetryable = false
+                        otpStatusMessage = res.message
+                        otpCooldownSec = security.getOtpResendCooldownSeconds()
+                    }
+                    is EmailOtpSendResult.Cooldown -> {
+                        otpStatusIsError = true
+                        otpStatusRetryable = false
+                        otpStatusMessage = res.message
+                        otpCooldownSec = res.retryAfterSeconds
+                    }
+                    is EmailOtpSendResult.NotConfigured -> {
+                        otpSent = false
+                        otpStatusIsError = true
+                        otpStatusRetryable = true
+                        otpStatusMessage = res.message
+                    }
+                    is EmailOtpSendResult.Failed -> {
+                        otpStatusIsError = true
+                        otpStatusRetryable = res.retryable
+                        otpStatusMessage = res.message
+                    }
+                }
+            }
+        }
+    }
+
+    val triggerVerifyOtp: () -> Unit = {
+        if (!isVerifyingOtp) {
+            isVerifyingOtp = true
+            otpStatusMessage = null
+            errorMessage = null
+            scope.launch {
+                val res = security.verifyEmailOtp(email, otpCode)
+                isVerifyingOtp = false
+                when (res) {
+                    is EmailOtpVerifyResult.Verified -> {
+                        emailVerified = true
+                        otpSent = false
+                        otpStatusIsError = false
+                        otpStatusRetryable = false
+                        otpStatusMessage = res.message
+                        onShowMessage("Email verified.")
+                    }
+                    is EmailOtpVerifyResult.InvalidCode -> {
+                        otpStatusIsError = true
+                        otpStatusRetryable = false
+                        otpStatusMessage = res.message
+                    }
+                    is EmailOtpVerifyResult.Expired -> {
+                        otpSent = false
+                        otpStatusIsError = true
+                        otpStatusRetryable = true
+                        otpStatusMessage = res.message
+                    }
+                    is EmailOtpVerifyResult.LockedOut -> {
+                        otpStatusIsError = true
+                        otpStatusRetryable = true
+                        otpStatusMessage = res.message
+                    }
+                    is EmailOtpVerifyResult.Failed -> {
+                        otpStatusIsError = true
+                        otpStatusRetryable = res.retryable
+                        otpStatusMessage = res.message
+                    }
+                }
+            }
+        }
     }
 
     val openDatePicker: () -> Unit = {
@@ -259,11 +369,37 @@ internal fun AdultRegistrationScreen(
         }
     }
 
+    val submitRegistration: () -> Unit = {
+        val draft = AdultRegistrationDraft(
+            fullName = fullName,
+            dateOfBirthIso = dobIso,
+            email = email,
+            pin = pin,
+            confirmPin = confirmPin,
+            confirmAdult18Plus = confirmAdult18Plus,
+        )
+        security.registerProfileAndPin(draft)
+            .onSuccess { outcome ->
+                when (outcome) {
+                    is AdultRegistrationOutcome.Activated -> {
+                        onShowMessage("Email verified & Adult Mode unlocked.")
+                        onActivated()
+                    }
+                    is AdultRegistrationOutcome.EligibilityNotMet -> {
+                        onEligibilityNotMet(outcome.reason)
+                    }
+                }
+            }
+            .onFailure { err ->
+                errorMessage = err.message ?: "Unable to complete registration. Please review your details and retry."
+            }
+    }
+
     Scaffold(
         topBar = {
             AdultTopBar(
-                title = "First-Time Registration",
-                subtitle = "18+ Setup & Private PIN",
+                title = "Adult Mode Registration",
+                subtitle = "18+ Verification & Private PIN",
                 onBack = onBack,
             )
         }
@@ -293,12 +429,13 @@ internal fun AdultRegistrationScreen(
                     ) {
                         Icon(Icons.Rounded.WarningAmber, contentDescription = null, modifier = Modifier.size(20.dp))
                         Text(
-                            text = "Your Date of Birth is used ONLY in memory to check age and is never saved to disk. Self-declared birthdays do not bypass external age assurance.",
+                            text = "Date of Birth is checked in memory only and never saved to disk. Email verification alone does not prove legal adulthood.",
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
                 }
 
+                // 1. Full Name
                 OutlinedTextField(
                     value = fullName,
                     onValueChange = { fullName = it.take(80); errorMessage = null },
@@ -310,6 +447,7 @@ internal fun AdultRegistrationScreen(
                         .testTag("adult_reg_full_name"),
                 )
 
+                // 2. Date of Birth
                 OutlinedTextField(
                     value = dobIso,
                     onValueChange = { dobIso = it.take(10); errorMessage = null },
@@ -317,7 +455,7 @@ internal fun AdultRegistrationScreen(
                     singleLine = true,
                     shape = RoundedCornerShape(14.dp),
                     trailingIcon = {
-                        androidx.compose.material3.IconButton(
+                        IconButton(
                             onClick = openDatePicker,
                             modifier = Modifier.testTag("adult_reg_dob_picker"),
                         ) {
@@ -331,9 +469,9 @@ internal fun AdultRegistrationScreen(
                             calculatedAge != null && calculatedAge < 18 ->
                                 Text("Calculated age: $calculatedAge — Access restricted to 18+.", color = AdultRose)
                             calculatedAge != null ->
-                                Text("Calculated age: $calculatedAge years (eligible range — external verification may still apply).", color = AdultEmerald)
+                                Text("Calculated age: $calculatedAge years (eligible age range).", color = AdultEmerald)
                             else ->
-                                Text("Tap the calendar icon to select your birth date.")
+                                Text("Tap the calendar icon to pick your birth date.")
                         }
                     },
                     modifier = Modifier
@@ -341,40 +479,201 @@ internal fun AdultRegistrationScreen(
                         .testTag("adult_reg_dob"),
                 )
 
+                // 3. Email Address + Verified Badge + Send OTP
                 OutlinedTextField(
-                    value = fatherName,
-                    onValueChange = { fatherName = it.take(80) },
-                    label = { Text("Father's Name (optional)") },
+                    value = email,
+                    onValueChange = { next ->
+                        val trimmed = next.take(160)
+                        if (!trimmed.equals(email, ignoreCase = true)) {
+                            if (emailVerified || otpSent) {
+                                security.clearEmailVerification()
+                                emailVerified = false
+                                otpSent = false
+                                otpCode = ""
+                                otpStatusMessage = null
+                            }
+                        }
+                        email = trimmed
+                        errorMessage = null
+                    },
+                    label = { Text("Email Address *") },
                     singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                    leadingIcon = { Icon(Icons.Rounded.Email, contentDescription = null) },
+                    trailingIcon = if (emailVerified) {
+                        {
+                            Icon(
+                                Icons.Rounded.CheckCircle,
+                                contentDescription = "Email verified",
+                                tint = AdultEmerald,
+                            )
+                        }
+                    } else null,
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .testTag("adult_reg_father_name"),
+                        .testTag("adult_reg_email"),
                 )
 
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (emailVerified) {
+                        AdultBadgePill(
+                            label = "VERIFIED",
+                            containerColor = AdultEmeraldContainer,
+                            contentColor = AdultEmerald,
+                            icon = Icons.Rounded.CheckCircle,
+                            modifier = Modifier.testTag("adult_email_verified_badge"),
+                        )
+                        Text(
+                            text = "Email verified with 6-digit OTP",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AdultEmerald,
+                        )
+                    } else {
+                        OutlinedButton(
+                            onClick = triggerSendOtp,
+                            enabled = !isSendingOtp && otpCooldownSec == 0L,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("adult_reg_send_otp_button"),
+                        ) {
+                            if (isSendingOtp) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                Spacer(Modifier.width(8.dp))
+                                Text("Sending…")
+                            } else {
+                                Text(
+                                    when {
+                                        otpCooldownSec > 0L -> "Resend OTP (${otpCooldownSec}s)"
+                                        otpSent -> "Resend OTP"
+                                        else -> "Send 6-Digit OTP"
+                                    }
+                                )
+                            }
+                        }
+                        if (!security.isEmailOtpConfigured) {
+                            AdultBadgePill(
+                                label = "OTP Backend Needed",
+                                containerColor = AdultRoseContainer,
+                                contentColor = AdultRose,
+                            )
+                        }
+                    }
+                }
+
+                // 4. 6-digit Email OTP field + Verify button
+                if (!emailVerified) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        OutlinedTextField(
+                            value = otpCode,
+                            onValueChange = { next ->
+                                otpCode = next.filter { it.isDigit() }.take(6)
+                                otpStatusMessage = null
+                                errorMessage = null
+                            },
+                            label = { Text("6-Digit Email OTP *") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                            supportingText = {
+                                when {
+                                    isSendingOtp -> Text("Sending 6-digit code to your email…")
+                                    otpSent -> Text("Code expires in 5 minutes • Single-use only", color = AdultEmerald)
+                                    else -> Text("Enter the 6-digit code from your inbox.")
+                                }
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("adult_reg_otp_input"),
+                        )
+                        Button(
+                            onClick = triggerVerifyOtp,
+                            enabled = !isVerifyingOtp && otpCode.length == 6,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .padding(top = 8.dp)
+                                .height(50.dp)
+                                .testTag("adult_reg_verify_otp_button"),
+                        ) {
+                            if (isVerifyingOtp) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                )
+                            } else {
+                                Text("Verify")
+                            }
+                        }
+                    }
+                }
+
+                if (!otpStatusMessage.isNullOrBlank()) {
+                    Surface(
+                        color = if (otpStatusIsError) AdultRoseContainer else AdultEmeraldContainer,
+                        contentColor = if (otpStatusIsError) AdultRose else AdultEmerald,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("adult_reg_otp_status"),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = otpStatusMessage.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (otpStatusIsError && otpStatusRetryable && otpCooldownSec == 0L && !emailVerified) {
+                                TextButton(
+                                    onClick = triggerSendOtp,
+                                    modifier = Modifier.testTag("adult_reg_otp_retry_button"),
+                                ) {
+                                    Text("Retry", color = AdultRose, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 5. Create PIN
                 AdultPinField(
                     value = pin,
                     onValueChange = { pin = it; errorMessage = null },
-                    label = "Create Private PIN (6–16 characters) *",
+                    label = "Create PIN (6–16 characters) *",
                     supportingText = "Avoid simple sequences like 123456 or repeated digits.",
                     testTag = "adult_reg_pin",
                     toggleTestTag = "adult_reg_pin_toggle",
                 )
 
+                // 6. Confirm PIN
                 AdultPinField(
                     value = confirmPin,
                     onValueChange = { confirmPin = it; errorMessage = null },
-                    label = "Confirm Private PIN *",
+                    label = "Confirm PIN *",
                     isError = confirmPin.isNotBlank() && confirmPin != pin,
                     supportingText = if (confirmPin.isNotBlank() && confirmPin != pin) "PIN entries do not match." else null,
                     testTag = "adult_reg_confirm_pin",
                     toggleTestTag = "adult_reg_confirm_pin_toggle",
                 )
 
+                // Explicit 18+ confirmation
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { consentChecked = !consentChecked },
+                        .clickable { confirmAdult18Plus = !confirmAdult18Plus; errorMessage = null },
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
                     shape = RoundedCornerShape(14.dp),
                 ) {
@@ -383,18 +682,18 @@ internal fun AdultRegistrationScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Checkbox(
-                            checked = consentChecked,
-                            onCheckedChange = { consentChecked = it; errorMessage = null },
-                            modifier = Modifier.testTag("adult_reg_consent_checkbox"),
+                            checked = confirmAdult18Plus,
+                            onCheckedChange = { confirmAdult18Plus = it; errorMessage = null },
+                            modifier = Modifier.testTag("adult_reg_18plus_checkbox"),
                         )
                         Column(modifier = Modifier.padding(end = 8.dp)) {
                             Text(
-                                text = "Privacy Notice & Explicit Consent",
+                                text = "18+ Confirmation",
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.SemiBold,
                             )
                             Text(
-                                text = "I confirm I am at least 18 years old and agree that Adult Mode stores my encrypted profile locally in an isolated module. No raw ID, selfie, or DOB is stored.",
+                                text = "I confirm I am at least 18 years old. I understand email verification alone does not prove legal adulthood and Adult Mode opens only when all eligibility checks pass.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -407,50 +706,36 @@ internal fun AdultRegistrationScreen(
                         color = AdultRoseContainer,
                         contentColor = AdultRose,
                         shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("adult_reg_error_banner"),
                     ) {
-                        Text(
-                            text = errorMessage.orEmpty(),
-                            style = MaterialTheme.typography.bodySmall,
+                        Row(
                             modifier = Modifier.padding(12.dp),
-                        )
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = errorMessage.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(onClick = submitRegistration) {
+                                Text("Retry", color = AdultRose, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
                     }
                 }
 
                 Button(
-                    onClick = {
-                        val draft = AdultRegistrationDraft(
-                            fullName = fullName,
-                            dateOfBirthIso = dobIso,
-                            fatherName = fatherName,
-                            pin = pin,
-                            confirmPin = confirmPin,
-                            privacyConsentAccepted = consentChecked,
-                        )
-                        security.registerProfileAndPin(draft)
-                            .onSuccess { outcome ->
-                                when (outcome) {
-                                    is AdultRegistrationOutcome.Activated -> {
-                                        onShowMessage("Adult Mode registered and unlocked.")
-                                        onActivated()
-                                    }
-                                    is AdultRegistrationOutcome.PendingExternalAssurance -> {
-                                        onShowMessage("Registration saved privately. External age assurance is required to enable access.")
-                                        onPendingAssurance()
-                                    }
-                                }
-                            }
-                            .onFailure { err ->
-                                errorMessage = err.message ?: "Unable to complete registration."
-                            }
-                    },
+                    onClick = submitRegistration,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(52.dp)
                         .testTag("adult_reg_submit_button"),
                     shape = RoundedCornerShape(14.dp),
                 ) {
-                    Text("Save Registration & Continue", fontWeight = FontWeight.SemiBold)
+                    Text("Verify Eligibility & Continue", fontWeight = FontWeight.SemiBold)
                 }
 
                 Spacer(Modifier.height(12.dp))
@@ -462,8 +747,9 @@ internal fun AdultRegistrationScreen(
 @Composable
 internal fun AdultEligibilityScreen(
     security: AdultModeSecurityManager,
+    lastReason: String?,
     onRetrySuccess: () -> Unit,
-    onEditRegistration: () -> Unit,
+    onBackToRegistration: () -> Unit,
     onDeleteAndReset: () -> Unit,
     onClose: () -> Unit,
 ) {
@@ -472,20 +758,20 @@ internal fun AdultEligibilityScreen(
 
     val (badgeText, badgeColor, badgeBg, icon, title, reason) = when (val e = eligibility) {
         is AdultEligibilityResult.VerifiedAdult -> Tuple6(
-            "VERIFIED ELIGIBLE",
+            "ELIGIBLE • 18+",
             AdultEmerald,
             AdultEmeraldContainer,
             Icons.Rounded.VerifiedUser,
-            "Age Assurance Verified",
-            "Verified via ${e.providerHost}. You can now unlock Adult Mode with your private PIN.",
+            "Eligibility Requirements Met",
+            "Verified via ${e.providerHost}. Return to registration or unlock Adult Mode with your PIN.",
         )
-        is AdultEligibilityResult.PendingExternalVerification -> Tuple6(
-            "PENDING VERIFICATION",
+        is AdultEligibilityResult.VerificationRequired -> Tuple6(
+            "AGE CHECK REQUIRED",
             AdultAmber,
             AdultAmberContainer,
             Icons.Rounded.Shield,
-            "External Age Assurance Required",
-            e.reason,
+            "Additional Age Verification Required",
+            lastReason?.takeIf { it.isNotBlank() } ?: e.reason,
         )
         is AdultEligibilityResult.DeniedSupervised -> Tuple6(
             "ACCESS BLOCKED",
@@ -508,7 +794,7 @@ internal fun AdultEligibilityScreen(
             AdultRose,
             AdultRoseContainer,
             Icons.Rounded.WarningAmber,
-            "Age Verification Unavailable",
+            "Eligibility Check Unavailable",
             e.reason,
         )
     }
@@ -516,9 +802,9 @@ internal fun AdultEligibilityScreen(
     Scaffold(
         topBar = {
             AdultTopBar(
-                title = "Age Assurance & Eligibility",
-                subtitle = "Fail-Closed Protection",
-                onBack = onClose,
+                title = "Eligibility Check",
+                subtitle = "18+ Legal Age Assurance",
+                onBack = onBackToRegistration,
             )
         }
     ) { padding ->
@@ -570,9 +856,9 @@ internal fun AdultEligibilityScreen(
                         modifier = Modifier.padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text("Why Adult Mode remains locked", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                        Text("What happens next", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                         Text(
-                            text = "• This build ships without a commercial third-party age-verification API key or server.\n• KazisTube refuses to treat a self-declared birthday, checkbox, or PIN as legal proof of age.\n• When a privacy-preserving provider is integrated (via AgeAssuranceProvider), verified adults can unlock immediately using their saved encrypted PIN.",
+                            text = "• Email verification confirms ownership of your address, NOT legal adulthood.\n• No permanent pending lock is created — you can edit details, retry right here, or return cleanly anytime.\n• Adult Mode opens automatically once an eligible age-assurance check confirms 18+ status.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -594,27 +880,37 @@ internal fun AdultEligibilityScreen(
                 ) {
                     Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text("Recheck Eligibility Status")
+                    Text("Retry Eligibility Check")
                 }
 
                 OutlinedButton(
-                    onClick = onEditRegistration,
+                    onClick = onBackToRegistration,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(48.dp),
+                        .height(48.dp)
+                        .testTag("adult_eligibility_edit_button"),
                     shape = RoundedCornerShape(14.dp),
                 ) {
-                    Text("Update Registration / PIN")
+                    Text("Back to Registration")
                 }
 
                 TextButton(
-                    onClick = { showResetConfirm = true },
-                    colors = ButtonDefaults.textButtonColors(contentColor = AdultRose),
-                    modifier = Modifier.testTag("adult_eligibility_reset_button"),
+                    onClick = onClose,
+                    modifier = Modifier.testTag("adult_eligibility_close_button"),
                 ) {
-                    Icon(Icons.Rounded.DeleteForever, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Remove Saved Registration & Wipe Data")
+                    Text("Close Adult Mode")
+                }
+
+                if (security.hasAnyAccountData()) {
+                    TextButton(
+                        onClick = { showResetConfirm = true },
+                        colors = ButtonDefaults.textButtonColors(contentColor = AdultRose),
+                        modifier = Modifier.testTag("adult_eligibility_reset_button"),
+                    ) {
+                        Icon(Icons.Rounded.DeleteForever, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Clear Saved Adult Mode Data")
+                    }
                 }
             }
         }
@@ -622,9 +918,9 @@ internal fun AdultEligibilityScreen(
 
     if (showResetConfirm) {
         AdultConfirmDialog(
-            title = "Delete Saved Registration?",
-            message = "This permanently removes your pending Adult Mode profile, PIN hash, and any isolated data.",
-            confirmLabel = "Delete & Reset",
+            title = "Clear Adult Mode Data?",
+            message = "This permanently removes your saved Adult Mode profile, PIN hash, and any isolated data.",
+            confirmLabel = "Clear & Reset",
             isDestructive = true,
             onConfirm = {
                 showResetConfirm = false

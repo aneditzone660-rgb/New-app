@@ -5,8 +5,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import com.kazistube.adultmode.browser.AdultWebViewIsolation
 import com.kazistube.adultmode.data.AdultIsolatedStore
@@ -44,6 +47,7 @@ fun AdultModeFeature(
     modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
+    var lastEligibilityReason by remember { mutableStateOf<String?>(null) }
     val controller = remember(security, isolatedStore) {
         AdultModeController(
             security = security,
@@ -94,11 +98,13 @@ fun AdultModeFeature(
                 AdultModeRoute.REGISTRATION -> AdultRegistrationScreen(
                     security = security,
                     onActivated = {
+                        lastEligibilityReason = null
                         onAuthenticated()
                         controller.syncWithUnlockState(true)
                     },
-                    onPendingAssurance = {
-                        controller.navigate(AdultModeRoute.ELIGIBILITY, clearStack = true)
+                    onEligibilityNotMet = { reason ->
+                        lastEligibilityReason = reason
+                        controller.navigate(AdultModeRoute.ELIGIBILITY)
                     },
                     onBack = {
                         if (!controller.popBack()) handleLockAndExit()
@@ -108,11 +114,16 @@ fun AdultModeFeature(
 
                 AdultModeRoute.ELIGIBILITY -> AdultEligibilityScreen(
                     security = security,
+                    lastReason = lastEligibilityReason,
                     onRetrySuccess = {
-                        controller.navigate(AdultModeRoute.PIN_LOCK, clearStack = true)
+                        lastEligibilityReason = null
+                        controller.navigate(
+                            if (security.isConfigured()) AdultModeRoute.PIN_LOCK else AdultModeRoute.REGISTRATION,
+                            clearStack = true,
+                        )
                     },
-                    onEditRegistration = {
-                        controller.navigate(AdultModeRoute.REGISTRATION)
+                    onBackToRegistration = {
+                        controller.navigate(AdultModeRoute.REGISTRATION, clearStack = true)
                     },
                     onDeleteAndReset = handleFullDeleteAndWipe,
                     onClose = handleLockAndExit,

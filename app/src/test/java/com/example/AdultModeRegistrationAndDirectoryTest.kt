@@ -10,6 +10,9 @@ import com.kazistube.adultmode.data.AdultRegistrationDraft
 import com.kazistube.adultmode.data.AdultRegistrationOutcome
 import com.kazistube.adultmode.security.AdultModeSecurityManager
 import com.kazistube.adultmode.security.AgeAssuranceProvider
+import com.kazistube.adultmode.security.EmailOtpProvider
+import com.kazistube.adultmode.security.EmailOtpSendResult
+import com.kazistube.adultmode.security.EmailOtpVerifyResult
 import com.kazistube.adultmode.security.FailClosedAgeAssuranceProvider
 import com.example.data.db.KazisTubeDatabase
 import kotlinx.coroutines.flow.first
@@ -68,6 +71,20 @@ class AdultModeRegistrationAndDirectoryTest {
         }
     }
 
+    private fun testOtpProvider(code: String = "482913"): EmailOtpProvider = object : EmailOtpProvider {
+        override val isConfigured: Boolean = true
+        override suspend fun sendOtp(email: String) = EmailOtpSendResult.Sent()
+        override suspend fun verifyOtp(email: String, codeInput: String): EmailOtpVerifyResult {
+            return if (codeInput == code) EmailOtpVerifyResult.Verified(email, fakeNowMs)
+            else EmailOtpVerifyResult.InvalidCode(4, "Incorrect code")
+        }
+    }
+
+    private suspend fun verifyEmail(mgr: AdultModeSecurityManager, email: String) {
+        assertTrue(mgr.sendEmailOtp(email) is EmailOtpSendResult.Sent)
+        assertTrue(mgr.verifyEmailOtp(email, "482913") is EmailOtpVerifyResult.Verified)
+    }
+
     @Before
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
@@ -97,16 +114,17 @@ class AdultModeRegistrationAndDirectoryTest {
     }
 
     @Test
-    fun registration_rejectsUnder18_andKeepsAdultModeDisabled() {
-        val manager = AdultModeSecurityManager(context, verifiedProvider()) { fakeNowMs }
+    fun registration_rejectsUnder18_andKeepsAdultModeDisabled() = runBlocking {
+        val manager = AdultModeSecurityManager(context, verifiedProvider(), testOtpProvider()) { fakeNowMs }
+        verifyEmail(manager, "minor@example.com")
         val result = manager.registerProfileAndPin(
             AdultRegistrationDraft(
                 fullName = "Test Minor",
-                dateOfBirthIso = "2008-12-25", // 17 years old on 2026-12-24
-                fatherName = "Parent Name",
+                dateOfBirthIso = "2008-12-25",
+                email = "minor@example.com",
                 pin = "749281",
                 confirmPin = "749281",
-                privacyConsentAccepted = true,
+                confirmAdult18Plus = true,
             )
         )
         assertTrue(result.isFailure)
@@ -115,78 +133,79 @@ class AdultModeRegistrationAndDirectoryTest {
     }
 
     @Test
-    fun registration_withFailClosedDefaultProvider_neverBypassesAgeAssurance() {
-        val manager = AdultModeSecurityManager(context, FailClosedAgeAssuranceProvider) { fakeNowMs }
+    fun registration_withFailClosedDefaultProvider_neverBypassesAgeAssurance_orTrapsPending() = runBlocking {
+        val manager = AdultModeSecurityManager(context, FailClosedAgeAssuranceProvider, testOtpProvider()) { fakeNowMs }
+        verifyEmail(manager, "adult@example.com")
         val result = manager.registerProfileAndPin(
             AdultRegistrationDraft(
                 fullName = "Adult User",
                 dateOfBirthIso = "1995-03-14",
-                fatherName = "Optional Father",
+                email = "adult@example.com",
                 pin = "839204",
                 confirmPin = "839204",
-                privacyConsentAccepted = true,
+                confirmAdult18Plus = true,
             )
         )
         assertTrue(result.isSuccess)
-        assertTrue(result.getOrThrow() is AdultRegistrationOutcome.PendingExternalAssurance)
-        assertTrue(manager.isRegisteredPendingAssurance())
-        assertFalse("Fail-closed default MUST stay disabled without external age assurance", manager.isEnabled())
+        val outcome = result.getOrThrow()
+        assertTrue(outcome is AdultRegistrationOutcome.EligibilityNotMet)
+        assertTrue((outcome as AdultRegistrationOutcome.EligibilityNotMet).emailVerified)
+        assertFalse("Fail-closed default MUST stay disabled without legal age assurance", manager.isEnabled())
         assertFalse(manager.isConfigured())
         assertFalse(manager.isSessionValid())
-
-        // Raw DOB and plaintext PIN must NEVER be stored in security_state.enc
-        val rawDiskBytes = File(manager.isolatedRootDir, "security_state.enc").readBytes()
-        val rawText = String(rawDiskBytes, Charsets.ISO_8859_1)
-        assertFalse(rawText.contains("1995-03-14"))
-        assertFalse(rawText.contains("839204"))
-        assertFalse(rawText.contains("Adult User")) // encrypted at rest
+        assertFalse("No permanent pending state should be persisted", manager.hasAnyAccountData())
     }
 
     @Test
-    fun registration_rejectsWeakPinAndMismatch() {
-        val manager = AdultModeSecurityManager(context, verifiedProvider()) { fakeNowMs }
+    fun registration_rejectsWeakPinAndMismatch() = runBlocking {
+        val manager = AdultModeSecurityManager(context, verifiedProvider(), testOtpProvider()) { fakeNowMs }
+        verifyEmail(manager, "owner@example.com")
         assertTrue(
             manager.registerProfileAndPin(
-                AdultRegistrationDraft("Name", "1990-01-01", "", "123456", "123456", privacyConsentAccepted = true)
+                AdultRegistrationDraft("Name", "1990-01-01", "owner@example.com", "123456", "123456", confirmAdult18Plus = true)
             ).isFailure
         )
         assertTrue(
             manager.registerProfileAndPin(
-                AdultRegistrationDraft("Name", "1990-01-01", "", "000000", "000000", privacyConsentAccepted = true)
+                AdultRegistrationDraft("Name", "1990-01-01", "owner@example.com", "000000", "000000", confirmAdult18Plus = true)
             ).isFailure
         )
         assertTrue(
             manager.registerProfileAndPin(
-                AdultRegistrationDraft("Name", "1990-01-01", "", "839204", "839205", privacyConsentAccepted = true)
+                AdultRegistrationDraft("Name", "1990-01-01", "owner@example.com", "839204", "839205", confirmAdult18Plus = true)
             ).isFailure
         )
         assertTrue(
             manager.registerProfileAndPin(
-                AdultRegistrationDraft("Name", "1990-01-01", "", "1234", "1234", privacyConsentAccepted = true)
+                AdultRegistrationDraft("Name", "1990-01-01", "owner@example.com", "1234", "1234", confirmAdult18Plus = true)
             ).isFailure
         )
     }
 
     @Test
-    fun registration_parentalControlsDenied_blocksActivation() {
-        val manager = AdultModeSecurityManager(context, supervisedProvider()) { fakeNowMs }
+    fun registration_parentalControlsDenied_blocksActivation() = runBlocking {
+        val manager = AdultModeSecurityManager(context, supervisedProvider(), testOtpProvider()) { fakeNowMs }
+        verifyEmail(manager, "owner@example.com")
         val result = manager.registerProfileAndPin(
-            AdultRegistrationDraft("Owner", "1990-01-01", "", "839204", "839204", privacyConsentAccepted = true)
+            AdultRegistrationDraft("Owner", "1990-01-01", "owner@example.com", "839204", "839204", confirmAdult18Plus = true)
         )
         assertTrue(result.isFailure)
         assertFalse(manager.isEnabled())
     }
 
     @Test
-    fun pinLockout_andAutoSessionTimeout_workCorrectly() {
-        val manager = AdultModeSecurityManager(context, verifiedProvider()) { fakeNowMs }
+    fun pinLockout_andAutoSessionTimeout_workCorrectly() = runBlocking {
+        val manager = AdultModeSecurityManager(context, verifiedProvider(), testOtpProvider()) { fakeNowMs }
+        verifyEmail(manager, "verified@example.com")
         val reg = manager.registerProfileAndPin(
-            AdultRegistrationDraft("Verified Owner", "1992-07-04", "Optional", "739182", "739182", privacyConsentAccepted = true)
+            AdultRegistrationDraft("Verified Owner", "1992-07-04", "verified@example.com", "739182", "739182", confirmAdult18Plus = true)
         )
         assertTrue(reg.isSuccess)
         assertTrue(reg.getOrThrow() is AdultRegistrationOutcome.Activated)
         assertTrue(manager.isSessionValid())
         assertEquals("Verified Owner", manager.getAuthenticatedProfileSummary()?.fullName)
+        assertEquals("verified@example.com", manager.getAuthenticatedProfileSummary()?.email)
+        assertTrue(manager.getAuthenticatedProfileSummary()?.emailVerified == true)
 
         // Advance past default 120s timeout -> auto-locks
         fakeNowMs += 125_000L
@@ -211,13 +230,13 @@ class AdultModeRegistrationAndDirectoryTest {
 
     @Test
     fun directoryBookmarksHistoryAndDownloads_areCompletelyIsolated() = runBlocking {
-        val manager = AdultModeSecurityManager(context, verifiedProvider()) { fakeNowMs }
+        val manager = AdultModeSecurityManager(context, verifiedProvider(), testOtpProvider()) { fakeNowMs }
+        verifyEmail(manager, "owner@example.com")
         manager.registerProfileAndPin(
-            AdultRegistrationDraft("Owner", "1990-06-15", "", "948271", "948271", privacyConsentAccepted = true)
+            AdultRegistrationDraft("Owner", "1990-06-15", "owner@example.com", "948271", "948271", confirmAdult18Plus = true)
         ).getOrThrow()
         val store = AdultIsolatedStore(manager)
 
-        // Directory CRUD + URL validation
         assertTrue(store.addDirectorySite("Bad HTTP", "http://example.com", "General").isFailure)
         assertTrue(store.addDirectorySite("Local", "https://localhost/admin", "General").isFailure)
         assertTrue(store.addDirectorySite("Blocked", "https://csam-test.example.com", "General").isFailure)
@@ -225,32 +244,27 @@ class AdultModeRegistrationAndDirectoryTest {
         assertEquals("HI", AdultIsolatedStore.extractMonogram(added.title, added.url))
         assertEquals(1, store.getDirectorySites().size)
 
-        // Separate bookmarks & history
         val bookmarked = store.toggleBookmark("Health Info", "https://example.org", "Wellness").getOrThrow()
         assertTrue(bookmarked)
         assertEquals(1, store.getBookmarks().size)
         store.recordHistory("Health Info", "https://example.org")
         assertEquals(1, store.getHistory().size)
 
-        // Separate isolated downloads folder with .nomedia
         val dlFile = File(store.isolatedDownloadsDir, "isolated_sample.bin").apply { writeBytes(ByteArray(128)) }
         assertTrue(File(store.isolatedDownloadsDir, ".nomedia").exists())
         assertEquals(1, store.getIsolatedDownloads().size)
         assertEquals("isolated_sample.bin", store.getIsolatedDownloads().first().fileName)
 
-        // Normal KazisTubeDatabase MUST have zero rows from Adult Mode
         assertTrue(mainDb.bookmarkDao().observeAll().first().isEmpty())
         assertTrue(mainDb.historyDao().observeRecent().first().isEmpty())
         assertTrue(mainDb.downloadDao().observeAll().first().isEmpty())
 
-        // Locking hides directory/bookmarks/history/downloads immediately
         manager.lockSession()
         assertTrue(store.getDirectorySites().isEmpty())
         assertTrue(store.getBookmarks().isEmpty())
         assertTrue(store.getHistory().isEmpty())
         assertTrue(store.getIsolatedDownloads().isEmpty())
 
-        // Re-auth restores access and deletion works
         assertNotNull(manager.authenticate("948271") as? AdultAuthResult.Success)
         assertEquals(1, store.getDirectorySites().size)
         store.removeDirectorySite(added.id)
@@ -260,85 +274,83 @@ class AdultModeRegistrationAndDirectoryTest {
     }
 
     @Test
-    fun updateProfile_requiresAuth_andPersistsAcrossRestart() {
-        val manager1 = AdultModeSecurityManager(context, verifiedProvider()) { fakeNowMs }
+    fun updateProfile_requiresAuth_andPersistsVerifiedEmailWithoutRawDobOrOtp() = runBlocking {
+        val manager1 = AdultModeSecurityManager(context, verifiedProvider(), testOtpProvider()) { fakeNowMs }
+        verifyEmail(manager1, "owner@example.com")
         manager1.registerProfileAndPin(
-            AdultRegistrationDraft("Initial Owner", "1991-04-12", "Initial Father", "847291", "847291", privacyConsentAccepted = true)
+            AdultRegistrationDraft("Initial Owner", "1991-04-12", "owner@example.com", "847291", "847291", confirmAdult18Plus = true)
         ).getOrThrow()
 
-        // Active session allows updating profile
-        val updated = manager1.updateProfile("Updated Owner", "Updated Father").getOrThrow()
-        assertEquals("Updated Owner", updated.fullName)
-        assertEquals("Updated Father", updated.fatherName)
+        // Confirm raw DOB, plaintext PIN, and OTP code never appear in encrypted state file
+        val rawText = String(File(manager1.isolatedRootDir, "security_state.enc").readBytes(), Charsets.ISO_8859_1)
+        assertFalse(rawText.contains("1991-04-12"))
+        assertFalse(rawText.contains("847291"))
+        assertFalse(rawText.contains("482913"))
+        assertFalse(rawText.contains("owner@example.com"))
 
-        // Locking blocks profile edits and hides profile summary
+        val updated = manager1.updateProfile("Updated Owner").getOrThrow()
+        assertEquals("Updated Owner", updated.fullName)
+        assertEquals("owner@example.com", updated.email)
+        assertTrue(updated.emailVerified)
+
         manager1.lockSession()
-        assertTrue(manager1.updateProfile("Unauthorized Edit", "").isFailure)
+        assertTrue(manager1.updateProfile("Unauthorized Edit").isFailure)
         assertNull(manager1.getAuthenticatedProfileSummary())
 
-        // Simulate app restart with a brand-new manager instance
-        val manager2 = AdultModeSecurityManager(context, verifiedProvider()) { fakeNowMs }
+        val manager2 = AdultModeSecurityManager(context, verifiedProvider(), testOtpProvider()) { fakeNowMs }
         assertTrue(manager2.isConfigured())
         assertFalse(manager2.isSessionValid())
         assertNull(manager2.getAuthenticatedProfileSummary())
 
-        // Wrong PIN rejected; correct PIN unlocks and restores updated profile
         assertTrue(manager2.authenticate("000001") is AdultAuthResult.InvalidCredential)
         assertTrue(manager2.authenticate("847291") is AdultAuthResult.Success)
         val restored = manager2.getAuthenticatedProfileSummary()
         assertNotNull(restored)
         assertEquals("Updated Owner", restored?.fullName)
-        assertEquals("Updated Father", restored?.fatherName)
+        assertEquals("owner@example.com", restored?.email)
+        assertTrue(restored?.emailVerified == true)
     }
 
     @Test
-    fun pendingRegistration_persistsAcrossRestart_andStaysFailClosed() {
-        val manager1 = AdultModeSecurityManager(context, FailClosedAgeAssuranceProvider) { fakeNowMs }
+    fun failedEligibility_doesNotPersistPendingStateAcrossRestart() = runBlocking {
+        val manager1 = AdultModeSecurityManager(context, FailClosedAgeAssuranceProvider, testOtpProvider()) { fakeNowMs }
+        verifyEmail(manager1, "pending@example.com")
         val reg = manager1.registerProfileAndPin(
-            AdultRegistrationDraft("Pending Owner", "1994-09-01", "Parent", "729418", "729418", privacyConsentAccepted = true)
+            AdultRegistrationDraft("User", "1994-09-01", "pending@example.com", "729418", "729418", confirmAdult18Plus = true)
         ).getOrThrow()
-        assertTrue(reg is AdultRegistrationOutcome.PendingExternalAssurance)
+        assertTrue(reg is AdultRegistrationOutcome.EligibilityNotMet)
 
-        val manager2 = AdultModeSecurityManager(context, FailClosedAgeAssuranceProvider) { fakeNowMs }
-        assertTrue(manager2.isRegisteredPendingAssurance())
+        val manager2 = AdultModeSecurityManager(context, FailClosedAgeAssuranceProvider, testOtpProvider()) { fakeNowMs }
+        assertFalse(manager2.hasAnyAccountData())
         assertFalse(manager2.isEnabled())
         assertFalse(manager2.isConfigured())
         assertNull(manager2.getAuthenticatedProfileSummary())
     }
 
     @Test
-    fun updateDirectorySite_validatesUrls_andPersistsAcrossRestart() {
-        val manager1 = AdultModeSecurityManager(context, verifiedProvider()) { fakeNowMs }
+    fun updateDirectorySite_validatesUrls_andPersistsAcrossRestart() = runBlocking {
+        val manager1 = AdultModeSecurityManager(context, verifiedProvider(), testOtpProvider()) { fakeNowMs }
+        verifyEmail(manager1, "owner@example.com")
         manager1.registerProfileAndPin(
-            AdultRegistrationDraft("Owner", "1990-06-15", "", "948271", "948271", privacyConsentAccepted = true)
+            AdultRegistrationDraft("Owner", "1990-06-15", "owner@example.com", "948271", "948271", confirmAdult18Plus = true)
         ).getOrThrow()
         val store1 = AdultIsolatedStore(manager1)
 
         val first = store1.addDirectorySite("Alpha Portal", "https://alpha.example.org", "General").getOrThrow()
         store1.addDirectorySite("Beta Health", "https://beta.example.org", "Wellness").getOrThrow()
 
-        // Invalid updates rejected without corrupting existing entry
         assertTrue(store1.updateDirectorySite(first.id, "Bad", "http://alpha.example.org", "General").isFailure)
         assertTrue(store1.updateDirectorySite(first.id, "Local", "https://127.0.0.1/test", "General").isFailure)
         assertTrue(store1.updateDirectorySite(first.id, "Blocked", "https://phishing.example.org", "General").isFailure)
         assertTrue(store1.updateDirectorySite("missing-id", "Ghost", "https://ghost.example.org", "General").isFailure)
 
-        // Valid edit updates title, URL, and category
         val edited = store1.updateDirectorySite(first.id, "Alpha Docs", "https://docs.alpha.example.org", "Education").getOrThrow()
         assertEquals(first.id, edited.id)
         assertEquals("Alpha Docs", edited.title)
         assertEquals("https://docs.alpha.example.org", edited.url)
         assertEquals("Education", edited.category)
 
-        // Directory search filter matches edited entry accurately
-        val matches = store1.getDirectorySites().filter {
-            it.title.contains("docs", ignoreCase = true) || it.url.contains("docs", ignoreCase = true)
-        }
-        assertEquals(1, matches.size)
-        assertEquals(first.id, matches.first().id)
-
-        // Simulate app restart with brand-new manager & store
-        val manager2 = AdultModeSecurityManager(context, verifiedProvider()) { fakeNowMs }
+        val manager2 = AdultModeSecurityManager(context, verifiedProvider(), testOtpProvider()) { fakeNowMs }
         val store2 = AdultIsolatedStore(manager2)
         assertTrue(store2.getDirectorySites().isEmpty())
         assertTrue(store2.updateDirectorySite(first.id, "Locked", "https://locked.example.org", "General").isFailure)

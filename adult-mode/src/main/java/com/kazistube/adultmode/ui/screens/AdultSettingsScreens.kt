@@ -139,17 +139,33 @@ internal fun AdultSettingsScreen(
                                 modifier = Modifier.padding(10.dp),
                             )
                         }
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
                                 text = profile?.fullName?.ifBlank { "Adult Mode Owner" } ?: "Adult Mode Owner",
                                 fontWeight = FontWeight.SemiBold,
                             )
+                            if (!profile?.email.isNullOrBlank()) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = profile?.email.orEmpty(),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    if (profile?.emailVerified == true) {
+                                        AdultBadgePill(
+                                            label = "VERIFIED",
+                                            containerColor = AdultEmeraldContainer,
+                                            contentColor = AdultEmerald,
+                                        )
+                                    }
+                                }
+                            }
                             Text(
-                                text = buildString {
-                                    if (!profile?.fatherName.isNullOrBlank()) append("Father: ${profile?.fatherName} • ")
-                                    append("Raw DOB never stored")
-                                },
-                                style = MaterialTheme.typography.bodySmall,
+                                text = "Raw DOB & OTP are never stored",
+                                style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
@@ -334,7 +350,6 @@ internal fun AdultSettingsScreen(
 
     if (showEditProfile) {
         var name by remember { mutableStateOf(profile?.fullName.orEmpty()) }
-        var father by remember { mutableStateOf(profile?.fatherName.orEmpty()) }
         AlertDialog(
             onDismissRequest = { showEditProfile = false },
             title = { Text("Edit Saved Profile") },
@@ -347,18 +362,11 @@ internal fun AdultSettingsScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    OutlinedTextField(
-                        value = father,
-                        onValueChange = { father = it.take(80) },
-                        label = { Text("Father's Name (optional)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
                 }
             },
             confirmButton = {
                 Button(onClick = {
-                    controller.updateProfile(name, father)
+                    controller.updateProfile(name)
                         .onSuccess {
                             showEditProfile = false
                             onShowMessage("Profile updated securely.")

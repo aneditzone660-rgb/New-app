@@ -86,7 +86,6 @@ internal class AdultModeController(
             isUnlocked && security.isSessionValid() -> AdultModeRoute.BROWSER_HOME
             security.isEnabled() -> AdultModeRoute.PIN_LOCK
             security.isDisabledWithSavedAccount() -> AdultModeRoute.PIN_LOCK
-            security.isRegisteredPendingAssurance() -> AdultModeRoute.ELIGIBILITY
             !security.hasSeenIntro() -> AdultModeRoute.INTRO
             else -> AdultModeRoute.REGISTRATION
         }
@@ -374,8 +373,8 @@ internal class AdultModeController(
             .onFailure { onShowMessage(it.message ?: "Could not save settings.") }
     }
 
-    fun updateProfile(fullName: String, fatherName: String): Result<AdultProfileSummary> {
-        return security.updateProfile(fullName, fatherName).also { res ->
+    fun updateProfile(fullName: String): Result<AdultProfileSummary> {
+        return security.updateProfile(fullName).also { res ->
             res.onSuccess { profile = it }
             securityEvents = security.getSecurityEvents().reversed()
         }

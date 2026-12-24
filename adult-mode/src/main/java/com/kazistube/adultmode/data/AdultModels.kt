@@ -80,25 +80,31 @@ data class AdultSecurityEvent(
     val eventCode: String,
 )
 
+/**
+ * Simplified Adult Mode registration draft.
+ * Contains ONLY the required fields: Full Name, Date of Birth (used in memory only),
+ * Email Address, Create PIN, Confirm PIN, and explicit 18+ confirmation.
+ */
 data class AdultRegistrationDraft(
     val fullName: String,
     val dateOfBirthIso: String,
-    val fatherName: String,
+    val email: String,
     val pin: String,
     val confirmPin: String,
-    val privacyConsentAccepted: Boolean = false,
+    val confirmAdult18Plus: Boolean = false,
 )
 
 data class AdultProfileSummary(
     val fullName: String,
-    val fatherName: String,
-    val registeredPendingAssurance: Boolean,
-    val privacyConsentAccepted: Boolean = false,
+    val email: String,
+    val emailVerified: Boolean,
+    val emailVerifiedAtMs: Long = 0L,
+    val confirmAdult18Plus: Boolean = false,
 )
 
 sealed class AdultEligibilityResult {
     data class VerifiedAdult(val providerHost: String, val expiresAtEpochMs: Long) : AdultEligibilityResult()
-    data class PendingExternalVerification(val reason: String) : AdultEligibilityResult()
+    data class VerificationRequired(val reason: String) : AdultEligibilityResult()
     data class DeniedSupervised(val reason: String) : AdultEligibilityResult()
     data class DeniedUnderage(val reason: String) : AdultEligibilityResult()
     data class DeniedUnavailable(val reason: String) : AdultEligibilityResult()
@@ -113,8 +119,13 @@ sealed class AdultAuthResult {
 }
 
 sealed class AdultRegistrationOutcome {
-    data class Activated(val sessionToken: String) : AdultRegistrationOutcome()
-    data class PendingExternalAssurance(val calculatedAge: Int, val reason: String) : AdultRegistrationOutcome()
+    data class Activated(val sessionToken: String, val emailVerified: Boolean) : AdultRegistrationOutcome()
+    data class EligibilityNotMet(
+        val calculatedAge: Int,
+        val emailVerified: Boolean,
+        val reason: String,
+        val retryable: Boolean = true,
+    ) : AdultRegistrationOutcome()
 }
 
 data class AdultBrowserIsolationStatus(

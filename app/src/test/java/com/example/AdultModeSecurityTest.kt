@@ -40,7 +40,7 @@ class AdultModeSecurityTest {
             return if (storedVerified && storedExpiresAtMs > nowMs) {
                 AdultEligibilityResult.VerifiedAdult(storedProviderHost, storedExpiresAtMs)
             } else {
-                AdultEligibilityResult.PendingExternalVerification("Verification required")
+                AdultEligibilityResult.VerificationRequired("Verification required")
             }
         }
     }
@@ -78,7 +78,7 @@ class AdultModeSecurityTest {
         assertFalse(mgr.isEnabled())
         assertFalse(mgr.isConfigured())
         assertFalse(mgr.isSessionValid())
-        assertTrue(mgr.evaluateEligibility() is AdultEligibilityResult.PendingExternalVerification)
+        assertTrue(mgr.evaluateEligibility() is AdultEligibilityResult.VerificationRequired)
 
         val res = mgr.activateModule("StrongPass#42", confirmAdult18Plus = true)
         assertTrue(res.isFailure)

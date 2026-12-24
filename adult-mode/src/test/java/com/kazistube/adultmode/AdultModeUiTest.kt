@@ -3,6 +3,7 @@ package com.kazistube.adultmode
 import android.content.Context
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -14,8 +15,15 @@ import com.kazistube.adultmode.data.AdultIsolatedStore
 import com.kazistube.adultmode.data.AdultRegistrationDraft
 import com.kazistube.adultmode.security.AdultModeSecurityManager
 import com.kazistube.adultmode.security.AgeAssuranceProvider
+import com.kazistube.adultmode.security.EmailOtpProvider
+import com.kazistube.adultmode.security.EmailOtpSendResult
+import com.kazistube.adultmode.security.EmailOtpVerifyResult
+import com.kazistube.adultmode.security.FailClosedAgeAssuranceProvider
+import com.kazistube.adultmode.security.UnconfiguredEmailOtpProvider
 import com.kazistube.adultmode.ui.AdultModeFeature
+import kotlinx.coroutines.runBlocking
 import org.junit.After
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -48,6 +56,15 @@ class AdultModeUiTest {
         }
     }
 
+    private fun testOtpProvider(expectedCode: String = "482913"): EmailOtpProvider = object : EmailOtpProvider {
+        override val isConfigured: Boolean = true
+        override suspend fun sendOtp(email: String) = EmailOtpSendResult.Sent()
+        override suspend fun verifyOtp(email: String, code: String): EmailOtpVerifyResult {
+            return if (code == expectedCode) EmailOtpVerifyResult.Verified(email, fakeNowMs)
+            else EmailOtpVerifyResult.InvalidCode(4, "Incorrect code")
+        }
+    }
+
     @Before
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
@@ -64,8 +81,8 @@ class AdultModeUiTest {
     }
 
     @Test
-    fun introNavigatesToRegistration_andEnforcesConsentValidation() {
-        val mgr = AdultModeSecurityManager(context, verifiedProvider) { fakeNowMs }
+    fun simplifiedRegistration_removesUnnecessaryFields_andShowsClearOtpErrorWhenUnconfigured() {
+        val mgr = AdultModeSecurityManager(context, verifiedProvider, UnconfiguredEmailOtpProvider) { fakeNowMs }
         val store = AdultIsolatedStore(mgr)
 
         composeRule.setContent {
@@ -79,26 +96,72 @@ class AdultModeUiTest {
             )
         }
 
-        // Intro screen visible first
         composeRule.onNodeWithText("Separate, Encrypted Private Space").assertIsDisplayed()
         composeRule.onNodeWithTag("adult_intro_continue_button").performScrollTo().performClick()
 
-        // Registration screen validates missing consent
-        composeRule.onNodeWithTag("adult_reg_full_name").performScrollTo().performTextInput("Test Owner")
+        // Confirm Father's Name, NID, and Passport fields are completely gone
+        assertTrue(composeRule.onAllNodesWithText("Father's Name", substring = true, ignoreCase = true).fetchSemanticsNodes().isEmpty())
+        assertTrue(composeRule.onAllNodesWithText("NID", substring = true, ignoreCase = true).fetchSemanticsNodes().isEmpty())
+        assertTrue(composeRule.onAllNodesWithText("Passport", substring = true, ignoreCase = true).fetchSemanticsNodes().isEmpty())
+
+        // Attempting to send OTP without a configured backend shows clear error + Retry
+        composeRule.onNodeWithTag("adult_reg_email").performScrollTo().performTextInput("owner@example.com")
+        composeRule.onNodeWithTag("adult_reg_send_otp_button").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("adult_reg_otp_status").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("adult_reg_otp_retry_button").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun simplifiedRegistration_verifiesEmailOtp_marksVerified_andChecksAgeAssurance() {
+        val mgr = AdultModeSecurityManager(context, FailClosedAgeAssuranceProvider, testOtpProvider("482913")) { fakeNowMs }
+        val store = AdultIsolatedStore(mgr)
+
+        composeRule.setContent {
+            AdultModeFeature(
+                security = mgr,
+                isolatedStore = store,
+                isUnlocked = false,
+                onAuthenticated = {},
+                onLockAndClose = {},
+                onShowMessage = {},
+            )
+        }
+
+        composeRule.onNodeWithTag("adult_intro_continue_button").performScrollTo().performClick()
+        composeRule.onNodeWithTag("adult_reg_full_name").performScrollTo().performTextInput("Adult Owner")
         composeRule.onNodeWithTag("adult_reg_dob").performScrollTo().performTextInput("1995-05-10")
+        composeRule.onNodeWithTag("adult_reg_email").performScrollTo().performTextInput("owner@example.com")
+        composeRule.onNodeWithTag("adult_reg_send_otp_button").performScrollTo().performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("adult_reg_otp_input").performScrollTo().performTextInput("482913")
+        composeRule.onNodeWithTag("adult_reg_verify_otp_button").performScrollTo().performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("adult_email_verified_badge").performScrollTo().assertIsDisplayed()
+
         composeRule.onNodeWithTag("adult_reg_pin").performScrollTo().performTextInput("839204")
         composeRule.onNodeWithTag("adult_reg_confirm_pin").performScrollTo().performTextInput("839204")
+        composeRule.onNodeWithTag("adult_reg_18plus_checkbox").performScrollTo().performClick()
         composeRule.onNodeWithTag("adult_reg_submit_button").performScrollTo().performClick()
+        composeRule.waitForIdle()
 
-        composeRule.onNodeWithText("Please review and accept the privacy notice and consent to continue.")
-            .assertIsDisplayed()
+        // Fail-closed age assurance still prevents bypass — routes cleanly to retryable Eligibility screen
+        composeRule.onNodeWithText("Additional Age Verification Required").assertIsDisplayed()
+        composeRule.onNodeWithTag("adult_eligibility_retry_button").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("adult_eligibility_edit_button").performScrollTo().assertIsDisplayed()
     }
 
     @Test
     fun pinLockScreen_showsWrongPinErrorAndTogglesVisibility() {
-        val mgr = AdultModeSecurityManager(context, verifiedProvider) { fakeNowMs }
+        val mgr = AdultModeSecurityManager(context, verifiedProvider, testOtpProvider()) { fakeNowMs }
+        runBlocking {
+            mgr.sendEmailOtp("owner@example.com")
+            mgr.verifyEmailOtp("owner@example.com", "482913")
+        }
         mgr.registerProfileAndPin(
-            AdultRegistrationDraft("Owner", "1992-03-10", "", "839204", "839204", privacyConsentAccepted = true)
+            AdultRegistrationDraft("Owner", "1992-03-10", "owner@example.com", "839204", "839204", confirmAdult18Plus = true)
         ).getOrThrow()
         mgr.lockSession("TEST")
         val store = AdultIsolatedStore(mgr)
