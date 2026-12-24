@@ -297,6 +297,7 @@ fun SettingsScreen(
     onOpenHistory: () -> Unit,
     onOpenFileManager: () -> Unit,
     onOpenPrivateStore: () -> Unit,
+    onOpenRestrictedMode: () -> Unit = {},
     onOpenAbout: () -> Unit,
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -550,6 +551,26 @@ fun SettingsScreen(
                                 Text("Lock Now")
                             }
                         }
+                    }
+                }
+            }
+
+            // 7b. Optional Restricted Mode (18+) — hidden from Home/nav, fail-closed, disabled by default
+            item {
+                SettingsSectionCard(title = "Restricted Access (18+)") {
+                    Text(
+                        text = "Disabled by default and hidden from the Home Page, Gallery, Downloads, and normal browser. Activation requires separate strong authentication, parental-control checks, and a verified external HTTPS age-assurance provider (self-declared birthdays and PINs alone are never accepted).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedButton(
+                        onClick = onOpenRestrictedMode,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.testTag("settings_open_restricted_mode"),
+                    ) {
+                        Icon(Icons.Rounded.Security, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Manage Restricted Access")
                     }
                 }
             }

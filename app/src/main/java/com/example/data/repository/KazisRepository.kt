@@ -1,5 +1,6 @@
 package com.example.data.repository
 
+import androidx.room.withTransaction
 import com.example.data.db.AppSettingsEntity
 import com.example.data.db.BookmarkEntity
 import com.example.data.db.DownloadEntity
@@ -149,6 +150,10 @@ class KazisRepository(
 
     // Private Store metadata
     suspend fun insertVaultItem(item: VaultItemEntity): Long = workspaceDb.workspaceDao().insertVaultItem(item)
+    suspend fun insertAndVerifyVaultItem(item: VaultItemEntity): VaultItemEntity? = workspaceDb.withTransaction {
+        val rowId = workspaceDb.workspaceDao().insertVaultItem(item)
+        if (rowId <= 0L) null else workspaceDb.workspaceDao().getVaultItemById(rowId)
+    }
     suspend fun getVaultItem(id: Long): VaultItemEntity? = workspaceDb.workspaceDao().getVaultItemById(id)
     suspend fun renameVaultItem(id: Long, newName: String) = workspaceDb.workspaceDao().renameVaultItem(id, newName.trim())
     suspend fun deleteVaultItem(id: Long) = workspaceDb.workspaceDao().deleteVaultItemById(id)

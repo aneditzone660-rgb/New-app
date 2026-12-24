@@ -1,7 +1,10 @@
 package com.example.ui.screens
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.pdf.PdfRenderer
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -30,6 +33,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.Close
@@ -102,8 +106,10 @@ import com.example.ui.theme.RoseError
 import com.example.util.UrlAndFormatUtils
 import com.example.vault.PinVerifyResult
 import com.example.vault.VaultCryptoManager
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 
@@ -173,6 +179,7 @@ fun PrivateStoreScreen(
         contract = ActivityResultContracts.OpenMultipleDocuments(),
     ) { uris ->
         if (uris.isNotEmpty()) {
+            uris.forEach { vaultCrypto.tryPersistReadPermission(it) }
             onUserActivity()
             onImportFiles(uris, pendingMoveMode)
         }
@@ -182,6 +189,7 @@ fun PrivateStoreScreen(
         contract = ActivityResultContracts.OpenDocumentTree(),
     ) { treeUri ->
         if (treeUri != null) {
+            vaultCrypto.tryPersistReadPermission(treeUri)
             onUserActivity()
             onImportFolder(treeUri, pendingMoveMode)
         }
@@ -233,20 +241,26 @@ fun PrivateStoreScreen(
                 VaultCategory.PHOTO -> ZoomableImageView(uri = file, contentDescription = currentItem.displayName)
                 VaultCategory.VIDEO, VaultCategory.AUDIO -> InlineVideoPlayer(uri = Uri.fromFile(file), modifier = Modifier.fillMaxSize())
                 else -> {
-                    Column(
-                        modifier = Modifier.fillMaxSize().padding(32.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center,
+                    if (currentItem.originalExtension.equals("pdf", ignoreCase = true) ||
+                        currentItem.mimeType.equals("application/pdf", ignoreCase = true)
                     ) {
-                        Icon(Icons.Rounded.Description, contentDescription = null, tint = Color.White, modifier = Modifier.size(64.dp))
-                        Spacer(Modifier.height(12.dp))
-                        Text(currentItem.displayName, style = MaterialTheme.typography.titleLarge, color = Color.White)
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            "Encrypted document (${UrlAndFormatUtils.formatBytes(currentItem.sizeBytes)}). Use Export to open it in an external document viewer.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = Color(0xFFCBC6DE),
-                        )
+                        VaultPdfPreview(file = file, modifier = Modifier.fillMaxSize())
+                    } else {
+                        Column(
+                            modifier = Modifier.fillMaxSize().padding(32.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                        ) {
+                            Icon(Icons.Rounded.Description, contentDescription = null, tint = Color.White, modifier = Modifier.size(64.dp))
+                            Spacer(Modifier.height(12.dp))
+                            Text(currentItem.displayName, style = MaterialTheme.typography.titleLarge, color = Color.White)
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                "Encrypted document (${UrlAndFormatUtils.formatBytes(currentItem.sizeBytes)}). Use Export to open it in an external document viewer.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Color(0xFFCBC6DE),
+                            )
+                        }
                     }
                 }
             }
@@ -965,3 +979,176 @@ private fun VaultLockedView(
         )
     }
 }
+
+@Composable
+private fun VaultPdfPreview(
+    file: File,
+    modifier: Modifier = Modifier,
+) {
+    var pageIndex by remember(file) { mutableIntStateOf(0) }
+    var pageCount by remember(file) { mutableIntStateOf(0) }
+    var renderedBitmap by remember(file) { mutableStateOf<Bitmap?>(null) }
+    var renderError by remember(file) { mutableStateOf<String?>(null) }
+    var isRendering by remember(file) { mutableStateOf(true) }
+
+    val rendererHolder = remember(file) {
+        runCatching {
+            val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+            val renderer = PdfRenderer(pfd)
+            pageCount = renderer.pageCount
+            pfd to renderer
+        }.onFailure { err ->
+            renderError = if (err is SecurityException) {
+                "Password-protected PDF cannot be previewed in-app. Use Export to open it."
+            } else {
+                "Could not render PDF preview. The file may be corrupted or unsupported."
+            }
+            isRendering = false
+        }.getOrNull()
+    }
+
+    DisposableEffect(file, rendererHolder) {
+        onDispose {
+            renderedBitmap?.let { if (!it.isRecycled) it.recycle() }
+            renderedBitmap = null
+            rendererHolder?.let { (pfd, renderer) ->
+                runCatching { renderer.close() }
+                runCatching { pfd.close() }
+            }
+        }
+    }
+
+    LaunchedEffect(file, rendererHolder, pageIndex) {
+        val holder = rendererHolder ?: return@LaunchedEffect
+        val (_, renderer) = holder
+        if (renderer.pageCount <= 0) {
+            renderError = "This PDF contains no pages."
+            isRendering = false
+            return@LaunchedEffect
+        }
+        isRendering = true
+        val result = withContext(Dispatchers.IO) {
+            runCatching {
+                renderer.openPage(pageIndex.coerceIn(0, renderer.pageCount - 1)).use { page ->
+                    val maxDim = 1600
+                    val scale = minOf(maxDim.toFloat() / page.width.coerceAtLeast(1), maxDim.toFloat() / page.height.coerceAtLeast(1), 2.5f)
+                    val width = (page.width * scale).toInt().coerceAtLeast(1)
+                    val height = (page.height * scale).toInt().coerceAtLeast(1)
+                    val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                    Canvas(bitmap).drawColor(android.graphics.Color.WHITE)
+                    page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    bitmap
+                }
+            }
+        }
+        result.onSuccess { newBitmap ->
+            val old = renderedBitmap
+            renderedBitmap = newBitmap
+            if (old != null && old !== newBitmap && !old.isRecycled) {
+                old.recycle()
+            }
+            renderError = null
+        }.onFailure {
+            renderError = "Could not render page ${pageIndex + 1}."
+        }
+        isRendering = false
+    }
+
+    Box(
+        modifier = modifier
+            .background(Color(0xFF14121D))
+            .padding(top = 64.dp, bottom = 24.dp, start = 12.dp, end = 12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        when {
+            renderError != null -> {
+                Column(
+                    modifier = Modifier.padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Icon(Icons.Rounded.Description, contentDescription = null, tint = Color.White, modifier = Modifier.size(56.dp))
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        text = renderError!!,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Color(0xFFCBC6DE),
+                    )
+                }
+            }
+            isRendering && renderedBitmap == null -> {
+                CircularProgressIndicator(color = Color.White)
+            }
+            renderedBitmap != null -> {
+                Column(
+                    modifier = Modifier.fillMaxSize(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color.White),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Image(
+                            bitmap = renderedBitmap!!.asImageBitmap(),
+                            contentDescription = "PDF page ${pageIndex + 1} of $pageCount",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                        if (isRendering) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(28.dp),
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                    if (pageCount > 1) {
+                        Spacer(Modifier.height(12.dp))
+                        Surface(
+                            color = Color(0xCC1E1A2E),
+                            shape = RoundedCornerShape(24.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                IconButton(
+                                    onClick = { if (pageIndex > 0) pageIndex-- },
+                                    enabled = pageIndex > 0,
+                                    modifier = Modifier.testTag("vault_pdf_prev_page"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                        contentDescription = "Previous page",
+                                        tint = if (pageIndex > 0) Color.White else Color(0xFF6B6580),
+                                    )
+                                }
+                                Text(
+                                    text = "Page ${pageIndex + 1} / $pageCount",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = Color.White,
+                                )
+                                IconButton(
+                                    onClick = { if (pageIndex < pageCount - 1) pageIndex++ },
+                                    enabled = pageIndex < pageCount - 1,
+                                    modifier = Modifier.testTag("vault_pdf_next_page"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                                        contentDescription = "Next page",
+                                        tint = if (pageIndex < pageCount - 1) Color.White else Color(0xFF6B6580),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+

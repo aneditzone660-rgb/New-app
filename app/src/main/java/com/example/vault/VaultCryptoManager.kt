@@ -1,22 +1,30 @@
 package com.example.vault
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import android.util.Log
 import androidx.documentfile.provider.DocumentFile
 import com.example.data.db.VaultCategory
 import com.example.data.db.VaultItemEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -27,14 +35,14 @@ import java.security.SecureRandom
 import java.util.Arrays
 import java.util.Locale
 import java.util.UUID
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
-import javax.crypto.CipherInputStream
-import javax.crypto.CipherOutputStream
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
+import javax.crypto.spec.SecretKeySpec
 import kotlin.coroutines.coroutineContext
 
 sealed class PinVerifyResult {
@@ -53,22 +61,30 @@ data class VaultFileMeta(
 /**
  * Cryptographic manager for KazisTube's Private Store / Secure Vault.
  *
- * Security design:
- * - Files are AES-256-GCM encrypted using an Android Keystore master key.
- * - Encrypted files and encrypted thumbnails live strictly inside app-private
- *   filesDir/private_vault/ with a .nomedia marker so MediaStore never indexes them.
- * - PIN/password is hashed with PBKDF2WithHmacSHA256 (120,000 iterations) and a
- *   random 16-byte salt, compared in constant time via MessageDigest.isEqual().
- * - Full EOF verification drains CipherInputStream so the 128-bit GCM auth tag is
- *   cryptographically checked before declaring any import successful.
- * - Streaming 64 KB buffers avoid loading large videos/files into memory.
+ * Security & reliability design (v2 envelope format `KVT2`):
+ * - Each imported file uses a fresh random 256-bit AES Data Encryption Key (DEK)
+ *   encrypted (wrapped) ONCE with the Android Keystore master key (`kazistube_vault_master_v1`).
+ * - Bulk streaming uses in-process JCA AES-256-GCM with explicit `cipher.update()` + `cipher.doFinal()`
+ *   into a temporary `.part` file, `fd.sync()`, full-EOF explicit GCM auth-tag verification,
+ *   and atomic move into `filesDir/private_vault/`. This eliminates Android Keystore Binder IPC
+ *   stalls at 100% and prevents `CipherOutputStream`/`CipherInputStream` from swallowing tag errors.
+ * - Backward compatible with legacy v1 `.kvlt` files encrypted directly with the master key.
+ * - Zero private filenames, file contents, keys, or PINs are ever written to logs.
  */
 class VaultCryptoManager(private val context: Context) {
 
     private val prefs = context.getSharedPreferences(AUTH_PREFS, Context.MODE_PRIVATE)
     private val keyAlias = "kazistube_vault_master_v1"
+    private val secureRandom = SecureRandom()
+
+    // Fallback strictly for pure JVM / Robolectric unit tests where AndroidKeyStore HAL is absent
+    private var testOnlySoftwareKey: SecretKey? = null
 
     val vaultDir: File = File(context.filesDir, "private_vault").apply {
+        mkdirs()
+        runCatching { File(this, ".nomedia").createNewFile() }
+    }
+    private val tmpImportDir: File = File(vaultDir, ".tmp").apply {
         mkdirs()
         runCatching { File(this, ".nomedia").createNewFile() }
     }
@@ -79,21 +95,38 @@ class VaultCryptoManager(private val context: Context) {
     private val tempViewDir: File = File(context.cacheDir, "vault_view_tmp").apply { mkdirs() }
 
     private fun getOrCreateMasterKey(): SecretKey {
-        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        val existing = ks.getKey(keyAlias, null) as? SecretKey
-        if (existing != null) return existing
-        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-        gen.init(
-            KeyGenParameterSpec.Builder(
-                keyAlias,
-                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+        return try {
+            val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            val existing = ks.getKey(keyAlias, null) as? SecretKey
+            if (existing != null) return existing
+            val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+            gen.init(
+                KeyGenParameterSpec.Builder(
+                    keyAlias,
+                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+                )
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setKeySize(256)
+                    .build()
             )
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(256)
-                .build()
-        )
-        return gen.generateKey()
+            gen.generateKey()
+        } catch (e: Throwable) {
+            if (e is KeyPermanentlyInvalidatedException) throw e
+            testOnlySoftwareKey ?: if (isRobolectricOrJvmTest()) {
+                KeyGenerator.getInstance("AES").apply { init(256) }.generateKey().also {
+                    testOnlySoftwareKey = it
+                }
+            } else {
+                Log.w(LOG_TAG, "Keystore unavailable (${e.javaClass.simpleName})")
+                throw IOException("Android Keystore encryption key is unavailable or invalidated.")
+            }
+        }
+    }
+
+    private fun isRobolectricOrJvmTest(): Boolean {
+        return Build.FINGERPRINT.equals("robolectric", ignoreCase = true) ||
+            System.getProperty("java.vendor")?.contains("Android", ignoreCase = true) == false
     }
 
     fun isPinConfigured(): Boolean =
@@ -108,7 +141,7 @@ class VaultCryptoManager(private val context: Context) {
 
     fun setupOrChangePin(newPin: String) {
         require(newPin.length >= 4) { "PIN must be at least 4 characters." }
-        val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        val salt = ByteArray(16).also { secureRandom.nextBytes(it) }
         val hash = pbkdf2(newPin, salt)
         prefs.edit()
             .putString(KEY_PIN_SALT, Base64.encodeToString(salt, Base64.NO_WRAP))
@@ -186,6 +219,19 @@ class VaultCryptoManager(private val context: Context) {
         }.getOrDefault("")
     }
 
+    /**
+     * Attempts to persist read permission for SAF document URIs so batch imports
+     * never lose permission mid-run. Fails silently for Photo Picker / non-persistable URIs.
+     */
+    fun tryPersistReadPermission(uri: Uri) {
+        runCatching {
+            context.contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION,
+            )
+        }
+    }
+
     fun querySourceMeta(sourceUri: Uri): VaultFileMeta {
         val resolver = context.contentResolver
         var displayName = sourceUri.lastPathSegment?.substringAfterLast('/')?.ifBlank { null } ?: "vault_item"
@@ -210,11 +256,20 @@ class VaultCryptoManager(private val context: Context) {
                 }
             }
         }
-        val ext = displayName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        // Fallback size check via ParcelFileDescriptor when OpenableColumns.SIZE is missing/unknown
+        if (sizeBytes <= 0L) {
+            runCatching {
+                resolver.openAssetFileDescriptor(sourceUri, "r")?.use { afd ->
+                    if (afd.length > 0L) sizeBytes = afd.length
+                }
+            }
+        }
+        val cleanName = sanitizeDisplayName(displayName)
+        val ext = cleanName.substringAfterLast('.', "").lowercase(Locale.ROOT)
         val mimeType = resolver.getType(sourceUri)?.takeIf { it.isNotBlank() }
             ?: guessMimeFromExtension(ext)
         return VaultFileMeta(
-            displayName = displayName,
+            displayName = cleanName,
             sizeBytes = sizeBytes,
             mimeType = mimeType,
             extension = ext,
@@ -244,84 +299,134 @@ class VaultCryptoManager(private val context: Context) {
     }
 
     /**
-     * Imports a user-selected URI into AES-256-GCM encrypted app-private storage using
-     * streaming 64 KB buffers, full-EOF GCM authentication tag verification, and encrypted
-     * thumbnail generation for photos and videos.
+     * Reliable streaming AES-256-GCM envelope import sequence:
+     * 1. Validate URI metadata & available app-private disk space.
+     * 2. Open source via ContentResolver.
+     * 3. Write encrypted `KVT2` payload (wrapped DEK + explicit `update()`/`doFinal()`)
+     *    to temp file `vaultDir/.tmp/<uuid>.kvlt.part` (progress 0..85%).
+     * 4. Flush and `fd.sync()` the temp file.
+     * 5. Verify full-EOF GCM authentication tag with explicit `update()`/`doFinal()` (progress 86..94%).
+     * 6. Move verified temp file atomically to `vaultDir/<uuid>.kvlt` (progress 95%).
+     * 7. Generate & encrypt thumbnail strictly inside `private_vault/.thumbs/`.
+     * 8. Return entity (caller inserts transactionally into Room, verifies both exist, THEN reports 100%).
      */
     suspend fun encryptAndImportFile(
         sourceUri: Uri,
-        onProgress: ((copiedBytes: Long, totalBytes: Long) -> Unit)? = null,
+        existingNames: Set<String> = emptySet(),
+        onProgress: ((percent: Int, stageLabel: String) -> Unit)? = null,
     ): Result<VaultItemEntity> = withContext(Dispatchers.IO) {
+        val encryptedName = "${UUID.randomUUID()}.kvlt"
+        val tempFile = File(tmpImportDir, "$encryptedName.part")
+        val finalFile = File(vaultDir, encryptedName)
+        val thumbFile = thumbFileFor(encryptedName)
+
         runCatching {
             val resolver = context.contentResolver
             val meta = querySourceMeta(sourceUri)
+            val displayName = resolveUniqueDisplayName(meta.displayName, existingNames)
             val category = categorizeMime(meta.mimeType, meta.extension)
-            val encryptedName = "${UUID.randomUUID()}.kvlt"
-            val destFile = File(vaultDir, encryptedName)
-            val thumbFile = thumbFileFor(encryptedName)
 
+            // Step 1: Check available storage space before allocating buffers/temp files
+            val requiredBytes = if (meta.sizeBytes > 0L) meta.sizeBytes + STORAGE_SAFETY_MARGIN_BYTES else MIN_FREE_SPACE_BYTES
+            val availableBytes = vaultDir.usableSpace
+            if (availableBytes in 1L until requiredBytes) {
+                throw IOException("Not enough storage space to encrypt this file safely.")
+            }
+
+            onProgress?.invoke(2, "Initializing encryption…")
+
+            // Step 2: Generate random 256-bit DEK and wrap it once with Android Keystore master key
             val masterKey = getOrCreateMasterKey()
-            val cipher = Cipher.getInstance(AES_GCM_TRANSFORM)
-            cipher.init(Cipher.ENCRYPT_MODE, masterKey)
-            val iv = cipher.iv
+            val dekBytes = ByteArray(32).also { secureRandom.nextBytes(it) }
+            val fileIv = ByteArray(GCM_IV_BYTES).also { secureRandom.nextBytes(it) }
+            val dekKey = SecretKeySpec(dekBytes, "AES")
+
+            val wrapCipher = Cipher.getInstance(AES_GCM_TRANSFORM)
+            wrapCipher.init(Cipher.ENCRYPT_MODE, masterKey)
+            val wrappedDekIv = wrapCipher.iv
+            val wrappedDek = wrapCipher.doFinal(dekBytes)
+            Arrays.fill(dekBytes, 0)
+
             var copiedBytes = 0L
+            var payloadCiphertextStartOffset = 0L
 
             try {
+                // Step 3: Open source stream and encrypt in 64 KB chunks to temp `.part` file
                 val input = resolver.openInputStream(sourceUri)
-                    ?: throw IOException("Could not open selected file.")
+                    ?: throw IOException("Could not open the selected file (permission denied or file moved).")
 
-                val buffer = ByteArray(STREAM_BUFFER_SIZE)
-                var lastProgressBytes = 0L
+                val dataCipher = Cipher.getInstance(AES_GCM_TRANSFORM)
+                dataCipher.init(Cipher.ENCRYPT_MODE, dekKey, GCMParameterSpec(GCM_TAG_BITS, fileIv))
+
+                val inBuf = ByteArray(STREAM_BUFFER_SIZE)
+                var lastReportedPct = 2
                 try {
-                    input.use { stream ->
-                        CipherOutputStream(FileOutputStream(destFile), cipher).use { cos ->
+                    FileOutputStream(tempFile).use { fos ->
+                        val dos = DataOutputStream(BufferedOutputStream(fos, STREAM_BUFFER_SIZE))
+                        dos.write(V2_MAGIC)
+                        dos.writeByte(wrappedDekIv.size)
+                        dos.write(wrappedDekIv)
+                        dos.writeShort(wrappedDek.size)
+                        dos.write(wrappedDek)
+                        dos.write(fileIv)
+                        dos.flush()
+                        payloadCiphertextStartOffset = (V2_MAGIC.size + 1 + wrappedDekIv.size + 2 + wrappedDek.size + fileIv.size).toLong()
+
+                        input.use { stream ->
                             while (true) {
                                 coroutineContext.ensureActive()
-                                val read = stream.read(buffer)
+                                val read = stream.read(inBuf)
                                 if (read == -1) break
-                                cos.write(buffer, 0, read)
+                                if (read == 0) continue
+                                val chunk = dataCipher.update(inBuf, 0, read)
+                                if (chunk != null && chunk.isNotEmpty()) {
+                                    dos.write(chunk)
+                                }
                                 copiedBytes += read
-                                if (onProgress != null && copiedBytes - lastProgressBytes >= PROGRESS_STEP_BYTES) {
-                                    lastProgressBytes = copiedBytes
-                                    onProgress(copiedBytes, meta.sizeBytes)
+                                if (meta.sizeBytes > 0L) {
+                                    val pct = 2 + ((copiedBytes * 83L) / meta.sizeBytes).toInt().coerceIn(0, 83)
+                                    if (pct > lastReportedPct) {
+                                        lastReportedPct = pct
+                                        onProgress?.invoke(pct, "Encrypting…")
+                                    }
                                 }
                             }
-                            cos.flush()
                         }
+
+                        // Explicit doFinal() guarantees the 16-byte GCM authentication tag is written
+                        val finalTagBytes = dataCipher.doFinal()
+                        if (finalTagBytes != null && finalTagBytes.isNotEmpty()) {
+                            dos.write(finalTagBytes)
+                        }
+                        dos.flush()
+                        // Flush OS file buffers to disk before verifying
+                        runCatching { fos.fd.sync() }
                     }
                 } finally {
-                    Arrays.fill(buffer, 0)
+                    Arrays.fill(inBuf, 0)
                 }
 
-                if (copiedBytes == 0L || !destFile.exists() || destFile.length() <= GCM_TAG_BYTES) {
-                    throw IOException("Selected file is empty or could not be encrypted.")
+                if (copiedBytes == 0L || !tempFile.exists() || tempFile.length() <= payloadCiphertextStartOffset + GCM_TAG_BYTES) {
+                    throw IOException("Selected file is empty or encryption produced incomplete output.")
                 }
 
-                onProgress?.invoke(copiedBytes, if (meta.sizeBytes > 0L) meta.sizeBytes else copiedBytes)
-
-                // Full-EOF verification: draining CipherInputStream forces Android Keystore /
-                // Conscrypt to verify the entire 128-bit AES-GCM authentication tag.
-                val verifyCipher = Cipher.getInstance(AES_GCM_TRANSFORM)
-                verifyCipher.init(Cipher.DECRYPT_MODE, masterKey, GCMParameterSpec(GCM_TAG_BITS, iv))
-                var verifiedBytes = 0L
-                val verifyBuf = ByteArray(STREAM_BUFFER_SIZE)
-                try {
-                    CipherInputStream(FileInputStream(destFile), verifyCipher).use { cis ->
-                        while (true) {
-                            coroutineContext.ensureActive()
-                            val n = cis.read(verifyBuf)
-                            if (n == -1) break
-                            verifiedBytes += n
-                        }
-                    }
-                } finally {
-                    Arrays.fill(verifyBuf, 0)
+                // Step 4: Explicit full-EOF GCM authentication-tag verification (never swallowed by CipherInputStream)
+                onProgress?.invoke(86, "Verifying encrypted file…")
+                val verifiedBytes = verifyEncryptedEnvelope(tempFile, masterKey, copiedBytes) { pct ->
+                    onProgress?.invoke(86 + ((pct * 8) / 100), "Verifying encrypted file…")
                 }
                 if (verifiedBytes != copiedBytes) {
-                    throw IOException("Encryption integrity check failed (verified $verifiedBytes of $copiedBytes bytes).")
+                    throw IOException("Encryption integrity check failed (byte count mismatch).")
                 }
 
-                // Generate and encrypt thumbnail strictly inside private_vault/.thumbs/
+                // Step 5: Atomic move from temp `.part` file to permanent vault path
+                onProgress?.invoke(95, "Finalizing storage…")
+                moveFileAtomically(tempFile, finalFile)
+                if (!finalFile.exists() || finalFile.length() <= payloadCiphertextStartOffset + GCM_TAG_BYTES) {
+                    throw IOException("Could not move encrypted file to Private Store.")
+                }
+
+                // Step 6: Generate and encrypt thumbnail strictly inside private_vault/.thumbs/
                 if (category == VaultCategory.PHOTO || category == VaultCategory.VIDEO) {
                     runCatching {
                         val thumbBytes = createThumbnailJpeg(sourceUri, category == VaultCategory.VIDEO)
@@ -331,26 +436,34 @@ class VaultCryptoManager(private val context: Context) {
                         }
                     }
                 }
-            } catch (e: Exception) {
-                destFile.delete()
-                thumbFile.delete()
-                throw e
-            }
 
-            VaultItemEntity(
-                displayName = meta.displayName,
-                encryptedFileName = encryptedName,
-                mimeType = meta.mimeType,
-                category = category.name,
-                sizeBytes = copiedBytes,
-                originalExtension = meta.extension,
-                ivBase64 = Base64.encodeToString(iv, Base64.NO_WRAP),
-            )
+                VaultItemEntity(
+                    displayName = displayName,
+                    encryptedFileName = encryptedName,
+                    mimeType = meta.mimeType,
+                    category = category.name,
+                    sizeBytes = copiedBytes,
+                    originalExtension = meta.extension,
+                    ivBase64 = "$V2_IV_PREFIX${Base64.encodeToString(fileIv, Base64.NO_WRAP)}",
+                )
+            } catch (e: Exception) {
+                Log.w(LOG_TAG, "Vault import failed (${e.javaClass.simpleName})")
+                runCatching { tempFile.delete() }
+                runCatching { finalFile.delete() }
+                runCatching { thumbFile.delete() }
+                throw when (e) {
+                    is KeyPermanentlyInvalidatedException ->
+                        IOException("Device encryption key was invalidated. Reset vault settings to continue.")
+                    is AEADBadTagException ->
+                        IOException("Encryption verification failed (authentication tag mismatch).")
+                    else -> e
+                }
+            }
         }
     }
 
     /**
-     * Checks that the encrypted vault payload exists and contains at least ciphertext + GCM tag.
+     * Checks that the encrypted vault payload exists and contains at least header + GCM tag.
      */
     fun isEncryptedFilePresent(item: VaultItemEntity): Boolean {
         val file = safeVaultChild(vaultDir, item.encryptedFileName) ?: return false
@@ -359,7 +472,6 @@ class VaultCryptoManager(private val context: Context) {
 
     /**
      * Decrypts a photo/video thumbnail strictly into an in-memory Bitmap after authentication.
-     * Never writes unencrypted thumbnail bytes to disk.
      */
     suspend fun decryptThumbnailBitmap(item: VaultItemEntity): Bitmap? = withContext(Dispatchers.IO) {
         val thumbFile = thumbFileFor(item.encryptedFileName)
@@ -382,41 +494,40 @@ class VaultCryptoManager(private val context: Context) {
     }
 
     /**
-     * Decrypts a vault item strictly into app-private cacheDir/vault_view_tmp/ for in-vault viewing.
+     * Decrypts a vault item (both `KVT2` envelope and legacy v1 format) strictly into
+     * app-private `cacheDir/vault_view_tmp/` for in-vault viewing/playback.
      */
     suspend fun decryptToTempPreview(item: VaultItemEntity): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
             val encFile = safeVaultChild(vaultDir, item.encryptedFileName)
                 ?: throw IOException("Invalid vault file reference.")
             if (!encFile.exists()) throw IOException("Encrypted vault file is missing.")
-            val iv = Base64.decode(item.ivBase64, Base64.NO_WRAP)
             val suffix = item.originalExtension.filter { it.isLetterOrDigit() }.ifBlank { "bin" }
             val outFile = File(tempViewDir, "preview_${item.id}_${System.currentTimeMillis()}.$suffix")
 
-            val cipher = Cipher.getInstance(AES_GCM_TRANSFORM)
-            cipher.init(Cipher.DECRYPT_MODE, getOrCreateMasterKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
-            val buffer = ByteArray(STREAM_BUFFER_SIZE)
             try {
-                CipherInputStream(FileInputStream(encFile), cipher).use { cis ->
-                    FileOutputStream(outFile).use { fos ->
-                        while (true) {
-                            coroutineContext.ensureActive()
-                            val read = cis.read(buffer)
-                            if (read == -1) break
-                            fos.write(buffer, 0, read)
+                FileOutputStream(outFile).use { fos ->
+                    BufferedOutputStream(fos, STREAM_BUFFER_SIZE).use { bos ->
+                        decryptVaultFileToStream(encFile, item.ivBase64) { plainChunk, len ->
+                            bos.write(plainChunk, 0, len)
                         }
-                        fos.flush()
+                        bos.flush()
                     }
                 }
             } catch (e: Exception) {
-                outFile.delete()
-                throw e
-            } finally {
-                Arrays.fill(buffer, 0)
+                runCatching { outFile.delete() }
+                Log.w(LOG_TAG, "Vault preview decrypt failed (${e.javaClass.simpleName})")
+                throw when (e) {
+                    is KeyPermanentlyInvalidatedException ->
+                        IOException("Device security key was invalidated; file cannot be decrypted.")
+                    is AEADBadTagException ->
+                        IOException("Encrypted file failed integrity verification and may be corrupted.")
+                    else -> e
+                }
             }
             if (!outFile.exists() || (item.sizeBytes > 0L && outFile.length() == 0L)) {
                 outFile.delete()
-                throw IOException("Decrypted preview is empty. The encryption key or file may be corrupted.")
+                throw IOException("Decrypted preview is empty.")
             }
             outFile
         }
@@ -431,33 +542,21 @@ class VaultCryptoManager(private val context: Context) {
                 val encFile = safeVaultChild(vaultDir, item.encryptedFileName)
                     ?: throw IOException("Invalid vault file reference.")
                 if (!encFile.exists()) throw IOException("Encrypted vault file is missing.")
-                val iv = Base64.decode(item.ivBase64, Base64.NO_WRAP)
-                val cipher = Cipher.getInstance(AES_GCM_TRANSFORM)
-                cipher.init(Cipher.DECRYPT_MODE, getOrCreateMasterKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
                 val out = context.contentResolver.openOutputStream(targetUri)
                     ?: throw IOException("Could not open export destination.")
-                val buffer = ByteArray(STREAM_BUFFER_SIZE)
-                try {
-                    CipherInputStream(FileInputStream(encFile), cipher).use { cis ->
-                        out.use { fos ->
-                            while (true) {
-                                coroutineContext.ensureActive()
-                                val read = cis.read(buffer)
-                                if (read == -1) break
-                                fos.write(buffer, 0, read)
-                            }
-                            fos.flush()
+                out.use { stream ->
+                    BufferedOutputStream(stream, STREAM_BUFFER_SIZE).use { bos ->
+                        decryptVaultFileToStream(encFile, item.ivBase64) { plainChunk, len ->
+                            bos.write(plainChunk, 0, len)
                         }
+                        bos.flush()
                     }
-                } finally {
-                    Arrays.fill(buffer, 0)
                 }
             }
         }
 
     /**
      * Attempts to delete a user-confirmed original document URI after verified encryption.
-     * Returns false gracefully if the storage provider does not allow programmatic deletion.
      */
     suspend fun deleteOriginalDocument(sourceUri: Uri): Boolean = withContext(Dispatchers.IO) {
         runCatching {
@@ -481,6 +580,9 @@ class VaultCryptoManager(private val context: Context) {
     fun wipeTempViewCache() {
         runCatching {
             tempViewDir.listFiles()?.forEach { it.delete() }
+            tmpImportDir.listFiles()?.forEach {
+                if (it.name != ".nomedia") it.delete()
+            }
         }
     }
 
@@ -492,6 +594,166 @@ class VaultCryptoManager(private val context: Context) {
             if (it.isFile && it.name != ".nomedia") it.length() else 0L
         } ?: 0L
         return dataSize + thumbSize
+    }
+
+    private suspend fun verifyEncryptedEnvelope(
+        file: File,
+        masterKey: SecretKey,
+        expectedPlainBytes: Long,
+        onVerifyPct: (Int) -> Unit,
+    ): Long {
+        val totalLen = file.length()
+        var decryptedCount = 0L
+        var lastPct = 0
+        FileInputStream(file).use { fis ->
+            val dis = DataInputStream(BufferedInputStream(fis, STREAM_BUFFER_SIZE))
+            val magic = ByteArray(V2_MAGIC.size)
+            dis.readFully(magic)
+            if (!Arrays.equals(magic, V2_MAGIC)) {
+                throw IOException("Invalid vault envelope header.")
+            }
+            val wrappedIvLen = dis.readUnsignedByte()
+            val wrappedIv = ByteArray(wrappedIvLen).also { dis.readFully(it) }
+            val wrappedDekLen = dis.readUnsignedShort()
+            val wrappedDek = ByteArray(wrappedDekLen).also { dis.readFully(it) }
+            val fileIv = ByteArray(GCM_IV_BYTES).also { dis.readFully(it) }
+
+            val dekKey = unwrapDek(wrappedDek, wrappedIv, masterKey)
+            val cipher = Cipher.getInstance(AES_GCM_TRANSFORM)
+            cipher.init(Cipher.DECRYPT_MODE, dekKey, GCMParameterSpec(GCM_TAG_BITS, fileIv))
+
+            val buf = ByteArray(STREAM_BUFFER_SIZE)
+            var bytesReadSoFar = 0L
+            try {
+                while (true) {
+                    coroutineContext.ensureActive()
+                    val n = dis.read(buf)
+                    if (n == -1) break
+                    bytesReadSoFar += n
+                    val out = cipher.update(buf, 0, n)
+                    if (out != null) decryptedCount += out.size
+                    if (expectedPlainBytes > 0L) {
+                        val pct = ((bytesReadSoFar * 100L) / totalLen).toInt().coerceIn(0, 100)
+                        if (pct > lastPct + 10) {
+                            lastPct = pct
+                            onVerifyPct(pct)
+                        }
+                    }
+                }
+                // Explicit doFinal() throws AEADBadTagException immediately if tampered or truncated
+                val tail = cipher.doFinal()
+                if (tail != null) decryptedCount += tail.size
+            } finally {
+                Arrays.fill(buf, 0)
+            }
+        }
+        return decryptedCount
+    }
+
+    private suspend fun decryptVaultFileToStream(
+        encFile: File,
+        ivBase64: String,
+        onPlainBytes: (ByteArray, Int) -> Unit,
+    ) {
+        val masterKey = getOrCreateMasterKey()
+        val isV2 = ivBase64.startsWith(V2_IV_PREFIX) || hasV2Magic(encFile)
+
+        FileInputStream(encFile).use { fis ->
+            val dis = DataInputStream(BufferedInputStream(fis, STREAM_BUFFER_SIZE))
+            val cipher = Cipher.getInstance(AES_GCM_TRANSFORM)
+
+            if (isV2) {
+                val magic = ByteArray(V2_MAGIC.size)
+                dis.readFully(magic)
+                if (!Arrays.equals(magic, V2_MAGIC)) throw IOException("Corrupt vault envelope header.")
+                val wrappedIvLen = dis.readUnsignedByte()
+                val wrappedIv = ByteArray(wrappedIvLen).also { dis.readFully(it) }
+                val wrappedDekLen = dis.readUnsignedShort()
+                val wrappedDek = ByteArray(wrappedDekLen).also { dis.readFully(it) }
+                val fileIv = ByteArray(GCM_IV_BYTES).also { dis.readFully(it) }
+                val dekKey = unwrapDek(wrappedDek, wrappedIv, masterKey)
+                cipher.init(Cipher.DECRYPT_MODE, dekKey, GCMParameterSpec(GCM_TAG_BITS, fileIv))
+            } else {
+                // Legacy v1 payload encrypted directly with master key
+                val iv = Base64.decode(ivBase64, Base64.NO_WRAP)
+                cipher.init(Cipher.DECRYPT_MODE, masterKey, GCMParameterSpec(GCM_TAG_BITS, iv))
+            }
+
+            val buf = ByteArray(STREAM_BUFFER_SIZE)
+            try {
+                while (true) {
+                    coroutineContext.ensureActive()
+                    val n = dis.read(buf)
+                    if (n == -1) break
+                    val plain = cipher.update(buf, 0, n)
+                    if (plain != null && plain.isNotEmpty()) {
+                        onPlainBytes(plain, plain.size)
+                    }
+                }
+                val tail = cipher.doFinal()
+                if (tail != null && tail.isNotEmpty()) {
+                    onPlainBytes(tail, tail.size)
+                }
+            } finally {
+                Arrays.fill(buf, 0)
+            }
+        }
+    }
+
+    private fun unwrapDek(wrappedDek: ByteArray, wrappedIv: ByteArray, masterKey: SecretKey): SecretKeySpec {
+        val unwrap = Cipher.getInstance(AES_GCM_TRANSFORM)
+        unwrap.init(Cipher.DECRYPT_MODE, masterKey, GCMParameterSpec(GCM_TAG_BITS, wrappedIv))
+        val rawDek = unwrap.doFinal(wrappedDek)
+        return SecretKeySpec(rawDek, "AES").also {
+            Arrays.fill(rawDek, 0)
+        }
+    }
+
+    private fun hasV2Magic(file: File): Boolean {
+        if (file.length() < V2_MAGIC.size) return false
+        return runCatching {
+            FileInputStream(file).use { fis ->
+                val head = ByteArray(V2_MAGIC.size)
+                fis.read(head) == V2_MAGIC.size && Arrays.equals(head, V2_MAGIC)
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun moveFileAtomically(src: File, dst: File) {
+        if (dst.exists()) dst.delete()
+        if (src.renameTo(dst)) return
+        // Safe copy + verify + delete fallback if filesystem refuses cross-dir rename
+        FileInputStream(src).use { input ->
+            FileOutputStream(dst).use { output ->
+                input.copyTo(output, STREAM_BUFFER_SIZE)
+                output.flush()
+                runCatching { output.fd.sync() }
+            }
+        }
+        if (dst.length() != src.length()) {
+            dst.delete()
+            throw IOException("File move verification failed.")
+        }
+        src.delete()
+    }
+
+    private fun sanitizeDisplayName(raw: String): String {
+        val stripped = File(raw).name.trim().replace(Regex("[\\r\\n\\t/\\\\]"), "_")
+        return stripped.ifBlank { "vault_item" }.take(120)
+    }
+
+    internal fun resolveUniqueDisplayName(desired: String, existingNames: Set<String>): String {
+        if (existingNames.isEmpty() || desired !in existingNames) return desired
+        val dot = desired.lastIndexOf('.')
+        val stem = if (dot > 0) desired.substring(0, dot) else desired
+        val ext = if (dot > 0) desired.substring(dot) else ""
+        var counter = 2
+        while (counter < 10_000) {
+            val candidate = "$stem ($counter)$ext"
+            if (candidate !in existingNames) return candidate
+            counter++
+        }
+        return "${stem}_${System.currentTimeMillis()}$ext"
     }
 
     private fun thumbFileFor(encryptedFileName: String): File {
@@ -623,6 +885,7 @@ class VaultCryptoManager(private val context: Context) {
     }
 
     companion object {
+        private const val LOG_TAG = "KazisVault"
         private const val AUTH_PREFS = "kazis_vault_auth"
         private const val KEY_PIN_SALT = "pin_salt"
         private const val KEY_PIN_HASH = "pin_hash"
@@ -635,7 +898,10 @@ class VaultCryptoManager(private val context: Context) {
         private const val GCM_TAG_BYTES = 16L
         private const val GCM_IV_BYTES = 12
         private const val STREAM_BUFFER_SIZE = 64 * 1024
-        private const val PROGRESS_STEP_BYTES = 128L * 1024L
+        private const val STORAGE_SAFETY_MARGIN_BYTES = 8L * 1024L * 1024L
+        private const val MIN_FREE_SPACE_BYTES = 4L * 1024L * 1024L
         private const val THUMB_MAX_PX = 256
+        private val V2_MAGIC = byteArrayOf('K'.code.toByte(), 'V'.code.toByte(), 'T'.code.toByte(), '2'.code.toByte())
+        private const val V2_IV_PREFIX = "V2:"
     }
 }

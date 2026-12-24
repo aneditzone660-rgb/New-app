@@ -1098,6 +1098,7 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
             var failed = 0
             var lastError: String? = null
             val verifiedMoveOriginals = mutableListOf<Uri>()
+            val existingNames = vaultItems.value.mapTo(mutableSetOf()) { it.displayName }
 
             _vaultImportState.value = VaultImportState(
                 isImporting = true,
@@ -1105,11 +1106,13 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
                 totalCount = total,
                 currentIndex = 1,
                 currentFileName = "Preparing…",
+                currentPercent = 0,
             )
 
             try {
                 for ((idx, uri) in sourceUris.withIndex()) {
                     recordVaultActivity()
+                    vaultCrypto.tryPersistReadPermission(uri)
                     val meta = withContext(Dispatchers.IO) { vaultCrypto.querySourceMeta(uri) }
                     _vaultImportState.update {
                         it.copy(
@@ -1120,33 +1123,46 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
                         )
                     }
 
-                    val res = vaultCrypto.encryptAndImportFile(uri) { copied, totalBytes ->
-                        val pct = if (totalBytes > 0L) ((copied * 100L) / totalBytes).toInt().coerceIn(0, 100) else 0
+                    val res = vaultCrypto.encryptAndImportFile(
+                        sourceUri = uri,
+                        existingNames = existingNames,
+                    ) { pct, stageLabel ->
+                        // Never show 100% until encryption, move, AND DB transaction all verify
+                        val clamped = pct.coerceIn(0, 96)
                         _vaultImportState.update { st ->
-                            st.copy(currentPercent = pct)
+                            st.copy(
+                                currentPercent = clamped,
+                                currentFileName = if (clamped >= 86) "${meta.displayName} • $stageLabel" else meta.displayName,
+                            )
                         }
                     }
 
+                    var itemSucceeded = false
                     res.onSuccess { entity ->
-                        // Verify encrypted file exists on disk AND Room insert succeeds before counting success
+                        _vaultImportState.update {
+                            it.copy(currentPercent = 98, currentFileName = "${entity.displayName} • Saving record…")
+                        }
+                        // Confirm encrypted file exists AND transactional DB insert+readback succeeds
                         if (!vaultCrypto.isEncryptedFilePresent(entity)) {
                             vaultCrypto.deleteEncryptedFile(entity)
                             failed++
-                            lastError = "Encrypted file verification failed for ${entity.displayName}"
+                            lastError = "Encrypted file verification failed."
                         } else {
-                            val rowId = runCatching { repository.insertVaultItem(entity) }.getOrDefault(0L)
-                            if (rowId > 0L) {
+                            val persisted = runCatching { repository.insertAndVerifyVaultItem(entity) }.getOrNull()
+                            if (persisted != null && persisted.id > 0L && vaultCrypto.isEncryptedFilePresent(persisted)) {
+                                existingNames.add(persisted.displayName)
                                 succeeded++
+                                itemSucceeded = true
                                 if (moveMode) verifiedMoveOriginals.add(uri)
                             } else {
                                 vaultCrypto.deleteEncryptedFile(entity)
                                 failed++
-                                lastError = "Database registration failed for ${entity.displayName}"
+                                lastError = "Database registration failed."
                             }
                         }
                     }.onFailure { err ->
                         failed++
-                        lastError = err.message ?: "Failed to encrypt ${meta.displayName}"
+                        lastError = err.message ?: "Encryption failed."
                     }
 
                     _vaultImportState.update {
@@ -1154,7 +1170,7 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
                             succeededCount = succeeded,
                             failedCount = failed,
                             lastError = lastError,
-                            currentPercent = 100,
+                            currentPercent = if (itemSucceeded) 100 else it.currentPercent,
                         )
                     }
                 }

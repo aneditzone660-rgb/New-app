@@ -575,6 +575,7 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
                                         onOpenHistory = { viewModel.openOverlay(ActiveOverlay.HISTORY) },
                                         onOpenFileManager = { viewModel.openOverlay(ActiveOverlay.FILE_MANAGER) },
                                         onOpenPrivateStore = { viewModel.openOverlay(ActiveOverlay.PRIVATE_STORE) },
+                                        onOpenRestrictedMode = { viewModel.openOverlay(ActiveOverlay.ADULT_MODE) },
                                         onOpenAbout = { viewModel.openOverlay(ActiveOverlay.ABOUT) },
                                         onShowMessage = viewModel::emitMessage,
                                     )
