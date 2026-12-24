@@ -1,28 +1,15 @@
 from __future__ import annotations
 
 from urllib.parse import urlparse
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 import yt_dlp
 
-from email_otp import EmailOtpService
-
-app = FastAPI(title="KazisTube Backend (Extractor + Email OTP)", version="1.1.0")
-otp_service = EmailOtpService()
+app = FastAPI(title="KazisTube Optional Self-Hosted Extractor", version="1.0.0")
 
 
 class ExtractRequest(BaseModel):
     url: str
-
-
-class SendOtpRequest(BaseModel):
-    email: str
-
-
-class VerifyOtpRequest(BaseModel):
-    email: str
-    code: str
 
 
 def _is_safe_http_url(raw: str) -> bool:
@@ -32,26 +19,10 @@ def _is_safe_http_url(raw: str) -> bool:
 
 @app.get("/health")
 def health():
-    otp_health = otp_service.health_snapshot()
     return {
         "status": "ok",
         "yt_dlp_version": yt_dlp.version.__version__,
-        **otp_health,
     }
-
-
-@app.post("/send-otp")
-def send_otp(req: SendOtpRequest, request: Request):
-    forwarded_for = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-    client_ip = forwarded_for or (request.client.host if request.client else "unknown")
-    result = otp_service.send_otp(req.email, client_ip=client_ip)
-    return JSONResponse(status_code=result.status_code, content=result.payload)
-
-
-@app.post("/verify-otp")
-def verify_otp(req: VerifyOtpRequest):
-    result = otp_service.verify_otp(req.email, req.code)
-    return JSONResponse(status_code=result.status_code, content=result.payload)
 
 
 @app.post("/extract")

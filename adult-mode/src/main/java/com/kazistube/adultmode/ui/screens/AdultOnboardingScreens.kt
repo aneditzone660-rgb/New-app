@@ -19,14 +19,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.CalendarMonth
-import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteForever
-import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
@@ -41,7 +38,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -57,7 +53,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -65,7 +60,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -76,8 +70,6 @@ import com.kazistube.adultmode.data.AdultEligibilityResult
 import com.kazistube.adultmode.data.AdultRegistrationDraft
 import com.kazistube.adultmode.data.AdultRegistrationOutcome
 import com.kazistube.adultmode.security.AdultModeSecurityManager
-import com.kazistube.adultmode.security.EmailOtpSendResult
-import com.kazistube.adultmode.security.EmailOtpVerifyResult
 import com.kazistube.adultmode.ui.AdultAmber
 import com.kazistube.adultmode.ui.AdultAmberContainer
 import com.kazistube.adultmode.ui.AdultEmerald
@@ -89,7 +81,6 @@ import com.kazistube.adultmode.ui.components.AdultConfirmDialog
 import com.kazistube.adultmode.ui.components.AdultPinField
 import com.kazistube.adultmode.ui.components.AdultTopBar
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import java.util.Calendar
 import java.util.Locale
 
@@ -169,12 +160,12 @@ internal fun AdultIntroScreen(
                         IntroFeatureRow(
                             icon = Icons.Rounded.Security,
                             title = "Simple Setup, Strong Encryption",
-                            body = "Register with Name, Date of Birth, Email + 6-digit OTP, and a private PIN protected by Keystore AES-256-GCM.",
+                            body = "Register with Full Name, Date of Birth, and a private PIN protected by Keystore AES-256-GCM.",
                         )
                         IntroFeatureRow(
                             icon = Icons.Rounded.VerifiedUser,
                             title = "Strict 18+ Eligibility Check",
-                            body = "Email verification alone does not prove legal adulthood. Access is granted only when all eligibility requirements are satisfied.",
+                            body = "Access requires an 18+ declaration and satisfaction of applicable legal age-assurance requirements.",
                         )
                         IntroFeatureRow(
                             icon = Icons.Rounded.PrivacyTip,
@@ -237,116 +228,16 @@ internal fun AdultRegistrationScreen(
     onShowMessage: (String) -> Unit,
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
 
     var fullName by remember { mutableStateOf("") }
     var dobIso by remember { mutableStateOf("") }
-    var email by remember { mutableStateOf("") }
-    var otpCode by remember { mutableStateOf("") }
     var pin by remember { mutableStateOf("") }
     var confirmPin by remember { mutableStateOf("") }
     var confirmAdult18Plus by remember { mutableStateOf(false) }
-
-    var emailVerified by remember { mutableStateOf(false) }
-    var otpSent by remember { mutableStateOf(false) }
-    var isSendingOtp by remember { mutableStateOf(false) }
-    var isVerifyingOtp by remember { mutableStateOf(false) }
-    var otpCooldownSec by remember { mutableLongStateOf(security.getOtpResendCooldownSeconds()) }
-    var otpStatusMessage by remember { mutableStateOf<String?>(null) }
-    var otpStatusIsError by remember { mutableStateOf(false) }
-    var otpStatusRetryable by remember { mutableStateOf(true) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
-
-    LaunchedEffect(otpCooldownSec) {
-        if (otpCooldownSec > 0L) {
-            delay(1000L)
-            otpCooldownSec = security.getOtpResendCooldownSeconds()
-        }
-    }
 
     val calculatedAge = remember(dobIso) {
         if (dobIso.isBlank()) null else AdultModeSecurityManager.calculateAgeYears(dobIso)
-    }
-
-    val triggerSendOtp: () -> Unit = {
-        if (!isSendingOtp && otpCooldownSec == 0L) {
-            isSendingOtp = true
-            otpStatusMessage = null
-            errorMessage = null
-            scope.launch {
-                val res = security.sendEmailOtp(email)
-                isSendingOtp = false
-                when (res) {
-                    is EmailOtpSendResult.Sent -> {
-                        otpSent = true
-                        otpStatusIsError = false
-                        otpStatusRetryable = false
-                        otpStatusMessage = res.message
-                        otpCooldownSec = security.getOtpResendCooldownSeconds()
-                    }
-                    is EmailOtpSendResult.Cooldown -> {
-                        otpStatusIsError = true
-                        otpStatusRetryable = false
-                        otpStatusMessage = res.message
-                        otpCooldownSec = res.retryAfterSeconds
-                    }
-                    is EmailOtpSendResult.NotConfigured -> {
-                        otpSent = false
-                        otpStatusIsError = true
-                        otpStatusRetryable = true
-                        otpStatusMessage = res.message
-                    }
-                    is EmailOtpSendResult.Failed -> {
-                        otpStatusIsError = true
-                        otpStatusRetryable = res.retryable
-                        otpStatusMessage = res.message
-                    }
-                }
-            }
-        }
-    }
-
-    val triggerVerifyOtp: () -> Unit = {
-        if (!isVerifyingOtp) {
-            isVerifyingOtp = true
-            otpStatusMessage = null
-            errorMessage = null
-            scope.launch {
-                val res = security.verifyEmailOtp(email, otpCode)
-                isVerifyingOtp = false
-                when (res) {
-                    is EmailOtpVerifyResult.Verified -> {
-                        emailVerified = true
-                        otpSent = false
-                        otpStatusIsError = false
-                        otpStatusRetryable = false
-                        otpStatusMessage = res.message
-                        onShowMessage("Email verified.")
-                    }
-                    is EmailOtpVerifyResult.InvalidCode -> {
-                        otpStatusIsError = true
-                        otpStatusRetryable = false
-                        otpStatusMessage = res.message
-                    }
-                    is EmailOtpVerifyResult.Expired -> {
-                        otpSent = false
-                        otpStatusIsError = true
-                        otpStatusRetryable = true
-                        otpStatusMessage = res.message
-                    }
-                    is EmailOtpVerifyResult.LockedOut -> {
-                        otpStatusIsError = true
-                        otpStatusRetryable = true
-                        otpStatusMessage = res.message
-                    }
-                    is EmailOtpVerifyResult.Failed -> {
-                        otpStatusIsError = true
-                        otpStatusRetryable = res.retryable
-                        otpStatusMessage = res.message
-                    }
-                }
-            }
-        }
     }
 
     val openDatePicker: () -> Unit = {
@@ -373,7 +264,6 @@ internal fun AdultRegistrationScreen(
         val draft = AdultRegistrationDraft(
             fullName = fullName,
             dateOfBirthIso = dobIso,
-            email = email,
             pin = pin,
             confirmPin = confirmPin,
             confirmAdult18Plus = confirmAdult18Plus,
@@ -382,7 +272,7 @@ internal fun AdultRegistrationScreen(
             .onSuccess { outcome ->
                 when (outcome) {
                     is AdultRegistrationOutcome.Activated -> {
-                        onShowMessage("Email verified & Adult Mode unlocked.")
+                        onShowMessage("Adult Mode unlocked.")
                         onActivated()
                     }
                     is AdultRegistrationOutcome.EligibilityNotMet -> {
@@ -429,7 +319,7 @@ internal fun AdultRegistrationScreen(
                     ) {
                         Icon(Icons.Rounded.WarningAmber, contentDescription = null, modifier = Modifier.size(20.dp))
                         Text(
-                            text = "Date of Birth is checked in memory only and never saved to disk. Email verification alone does not prove legal adulthood.",
+                            text = "Date of Birth is checked in memory only and never saved to disk. Access is granted only when all applicable legal age-assurance requirements are satisfied.",
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
@@ -479,176 +369,7 @@ internal fun AdultRegistrationScreen(
                         .testTag("adult_reg_dob"),
                 )
 
-                // 3. Email Address + Verified Badge + Send OTP
-                OutlinedTextField(
-                    value = email,
-                    onValueChange = { next ->
-                        val trimmed = next.take(160)
-                        if (!trimmed.equals(email, ignoreCase = true)) {
-                            if (emailVerified || otpSent) {
-                                security.clearEmailVerification()
-                                emailVerified = false
-                                otpSent = false
-                                otpCode = ""
-                                otpStatusMessage = null
-                            }
-                        }
-                        email = trimmed
-                        errorMessage = null
-                    },
-                    label = { Text("Email Address *") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
-                    leadingIcon = { Icon(Icons.Rounded.Email, contentDescription = null) },
-                    trailingIcon = if (emailVerified) {
-                        {
-                            Icon(
-                                Icons.Rounded.CheckCircle,
-                                contentDescription = "Email verified",
-                                tint = AdultEmerald,
-                            )
-                        }
-                    } else null,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("adult_reg_email"),
-                )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (emailVerified) {
-                        AdultBadgePill(
-                            label = "VERIFIED",
-                            containerColor = AdultEmeraldContainer,
-                            contentColor = AdultEmerald,
-                            icon = Icons.Rounded.CheckCircle,
-                            modifier = Modifier.testTag("adult_email_verified_badge"),
-                        )
-                        Text(
-                            text = "Email verified with 6-digit OTP",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = AdultEmerald,
-                        )
-                    } else {
-                        OutlinedButton(
-                            onClick = triggerSendOtp,
-                            enabled = !isSendingOtp && otpCooldownSec == 0L,
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .height(48.dp)
-                                .testTag("adult_reg_send_otp_button"),
-                        ) {
-                            if (isSendingOtp) {
-                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                                Spacer(Modifier.width(8.dp))
-                                Text("Sending…")
-                            } else {
-                                Text(
-                                    when {
-                                        otpCooldownSec > 0L -> "Resend OTP (${otpCooldownSec}s)"
-                                        otpSent -> "Resend OTP"
-                                        else -> "Send 6-Digit OTP"
-                                    }
-                                )
-                            }
-                        }
-                        if (!security.isEmailOtpConfigured) {
-                            AdultBadgePill(
-                                label = "OTP Backend Needed",
-                                containerColor = AdultRoseContainer,
-                                contentColor = AdultRose,
-                            )
-                        }
-                    }
-                }
-
-                // 4. 6-digit Email OTP field + Verify button
-                if (!emailVerified) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.Top,
-                    ) {
-                        OutlinedTextField(
-                            value = otpCode,
-                            onValueChange = { next ->
-                                otpCode = next.filter { it.isDigit() }.take(6)
-                                otpStatusMessage = null
-                                errorMessage = null
-                            },
-                            label = { Text("6-Digit Email OTP *") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                            supportingText = {
-                                when {
-                                    isSendingOtp -> Text("Sending 6-digit code to your email…")
-                                    otpSent -> Text("Code expires in 5 minutes • Single-use only", color = AdultEmerald)
-                                    else -> Text("Enter the 6-digit code from your inbox.")
-                                }
-                            },
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("adult_reg_otp_input"),
-                        )
-                        Button(
-                            onClick = triggerVerifyOtp,
-                            enabled = !isVerifyingOtp && otpCode.length == 6,
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier
-                                .padding(top = 8.dp)
-                                .height(50.dp)
-                                .testTag("adult_reg_verify_otp_button"),
-                        ) {
-                            if (isVerifyingOtp) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = MaterialTheme.colorScheme.onPrimary,
-                                )
-                            } else {
-                                Text("Verify")
-                            }
-                        }
-                    }
-                }
-
-                if (!otpStatusMessage.isNullOrBlank()) {
-                    Surface(
-                        color = if (otpStatusIsError) AdultRoseContainer else AdultEmeraldContainer,
-                        contentColor = if (otpStatusIsError) AdultRose else AdultEmerald,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("adult_reg_otp_status"),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                text = otpStatusMessage.orEmpty(),
-                                style = MaterialTheme.typography.bodySmall,
-                                modifier = Modifier.weight(1f),
-                            )
-                            if (otpStatusIsError && otpStatusRetryable && otpCooldownSec == 0L && !emailVerified) {
-                                TextButton(
-                                    onClick = triggerSendOtp,
-                                    modifier = Modifier.testTag("adult_reg_otp_retry_button"),
-                                ) {
-                                    Text("Retry", color = AdultRose, fontWeight = FontWeight.SemiBold)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 5. Create PIN
+                // 3. Create PIN
                 AdultPinField(
                     value = pin,
                     onValueChange = { pin = it; errorMessage = null },
@@ -658,7 +379,7 @@ internal fun AdultRegistrationScreen(
                     toggleTestTag = "adult_reg_pin_toggle",
                 )
 
-                // 6. Confirm PIN
+                // 4. Confirm PIN
                 AdultPinField(
                     value = confirmPin,
                     onValueChange = { confirmPin = it; errorMessage = null },
@@ -669,7 +390,7 @@ internal fun AdultRegistrationScreen(
                     toggleTestTag = "adult_reg_confirm_pin_toggle",
                 )
 
-                // Explicit 18+ confirmation
+                // Explicit 18+ declaration
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -688,12 +409,12 @@ internal fun AdultRegistrationScreen(
                         )
                         Column(modifier = Modifier.padding(end = 8.dp)) {
                             Text(
-                                text = "18+ Confirmation",
+                                text = "18+ Declaration",
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.SemiBold,
                             )
                             Text(
-                                text = "I confirm I am at least 18 years old. I understand email verification alone does not prove legal adulthood and Adult Mode opens only when all eligibility checks pass.",
+                                text = "I declare that I am 18 years of age or older. I understand Adult Mode opens only when all legally required age-assurance checks pass.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -858,7 +579,7 @@ internal fun AdultEligibilityScreen(
                     ) {
                         Text("What happens next", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                         Text(
-                            text = "• Email verification confirms ownership of your address, NOT legal adulthood.\n• No permanent pending lock is created — you can edit details, retry right here, or return cleanly anytime.\n• Adult Mode opens automatically once an eligible age-assurance check confirms 18+ status.",
+                            text = "• Self-declared Date of Birth and 18+ declaration alone do not prove legal adulthood.\n• No permanent pending lock is created — you can edit details, retry right here, or return cleanly anytime.\n• Adult Mode opens once applicable legal age-assurance checks confirm 18+ status.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

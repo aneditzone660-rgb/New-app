@@ -11,18 +11,7 @@ import com.kazistube.adultmode.data.AdultRegistrationDraft
 import com.kazistube.adultmode.data.AdultRegistrationOutcome
 import com.kazistube.adultmode.security.AdultModeSecurityManager
 import com.kazistube.adultmode.security.AgeAssuranceProvider
-import com.kazistube.adultmode.security.EmailOtpProvider
-import com.kazistube.adultmode.security.EmailOtpSendResult
-import com.kazistube.adultmode.security.EmailOtpVerifyResult
 import com.kazistube.adultmode.security.FailClosedAgeAssuranceProvider
-import com.kazistube.adultmode.security.HttpEmailOtpProvider
-import com.kazistube.adultmode.security.UnconfiguredEmailOtpProvider
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
-import okhttp3.Protocol
-import okhttp3.Response
-import okhttp3.ResponseBody.Companion.toResponseBody
-import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -57,27 +46,6 @@ class AdultModeModuleTest {
         }
     }
 
-    private fun testOtpProvider(expectedCode: String = "482913"): EmailOtpProvider = object : EmailOtpProvider {
-        override val isConfigured: Boolean = true
-        override suspend fun sendOtp(email: String): EmailOtpSendResult {
-            return EmailOtpSendResult.Sent(expiresInSeconds = 300, cooldownSeconds = 60)
-        }
-
-        override suspend fun verifyOtp(email: String, code: String): EmailOtpVerifyResult {
-            return if (code == expectedCode) {
-                EmailOtpVerifyResult.Verified(email, fakeNowMs)
-            } else {
-                EmailOtpVerifyResult.InvalidCode(4, "Incorrect code")
-            }
-        }
-    }
-
-    private suspend fun verifyEmail(mgr: AdultModeSecurityManager, email: String, code: String = "482913") {
-        assertTrue(mgr.sendEmailOtp(email) is EmailOtpSendResult.Sent)
-        assertTrue(mgr.verifyEmailOtp(email, code) is EmailOtpVerifyResult.Verified)
-        assertTrue(mgr.isEmailVerifiedFor(email))
-    }
-
     @Before
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
@@ -94,131 +62,64 @@ class AdultModeModuleTest {
     }
 
     @Test
-    fun emailOtp_unconfiguredProvider_failsHonestlyWithoutBypass() = runBlocking {
-        val mgr = AdultModeSecurityManager(context, verifiedProvider, UnconfiguredEmailOtpProvider) { fakeNowMs }
-        assertFalse(mgr.isEmailOtpConfigured)
-        val send = mgr.sendEmailOtp("user@example.com")
-        assertTrue(send is EmailOtpSendResult.NotConfigured)
-        val verify = mgr.verifyEmailOtp("user@example.com", "123456")
-        assertTrue(verify is EmailOtpVerifyResult.Failed)
-        assertFalse(mgr.isEmailVerifiedFor("user@example.com"))
-    }
+    fun registration_requiresFullName_adultDob_18PlusDeclaration_andValidPin() {
+        val mgr = AdultModeSecurityManager(context, verifiedProvider) { fakeNowMs }
 
-    @Test
-    fun emailOtp_cooldown_invalidAttemptsLockout_expiry_andEmailChangeReset() = runBlocking {
-        val mgr = AdultModeSecurityManager(context, verifiedProvider, testOtpProvider("482913")) { fakeNowMs }
-
-        // Invalid email rejected
-        assertTrue(mgr.sendEmailOtp("not-an-email") is EmailOtpSendResult.Failed)
-
-        // Valid send starts 60s resend cooldown
-        assertTrue(mgr.sendEmailOtp("adult@example.com") is EmailOtpSendResult.Sent)
-        assertTrue(mgr.sendEmailOtp("adult@example.com") is EmailOtpSendResult.Cooldown)
-
-        // Non-6-digit code rejected immediately
-        assertTrue(mgr.verifyEmailOtp("adult@example.com", "12a4") is EmailOtpVerifyResult.InvalidCode)
-
-        // 5 wrong attempts trigger lockout
-        repeat(4) {
-            assertTrue(mgr.verifyEmailOtp("adult@example.com", "000000") is EmailOtpVerifyResult.InvalidCode)
-        }
-        assertTrue(mgr.verifyEmailOtp("adult@example.com", "000000") is EmailOtpVerifyResult.LockedOut)
-
-        // After cooldown expires, resend works; wait past 5m expiry -> Expired
-        fakeNowMs += 61_000L
-        assertTrue(mgr.sendEmailOtp("adult@example.com") is EmailOtpSendResult.Sent)
-        fakeNowMs += 301_000L
-        assertTrue(mgr.verifyEmailOtp("adult@example.com", "482913") is EmailOtpVerifyResult.Expired)
-
-        // Fresh resend + right code -> VERIFIED
-        assertTrue(mgr.sendEmailOtp("adult@example.com") is EmailOtpSendResult.Sent)
-        assertTrue(mgr.verifyEmailOtp("adult@example.com", "482913") is EmailOtpVerifyResult.Verified)
-        assertTrue(mgr.isEmailVerifiedFor("adult@example.com"))
-        assertFalse(mgr.isEmailVerifiedFor("other@example.com"))
-
-        // Reusing an already verified OTP is rejected
-        assertTrue(mgr.verifyEmailOtp("adult@example.com", "482913") is EmailOtpVerifyResult.Failed)
-
-        // Changing email clears verification immediately
-        mgr.clearEmailVerification()
-        assertFalse(mgr.isEmailVerifiedFor("adult@example.com"))
-    }
-
-    @Test
-    fun httpEmailOtpProvider_mapsSendAndVerifyStatusCodesProperly() = runBlocking {
-        var nextCode = 503
-        var nextBody = """{"sent":false,"message":"Missing SMTP_HOST"}"""
-        val mockClient = OkHttpClient.Builder()
-            .addInterceptor { chain ->
-                Response.Builder()
-                    .request(chain.request())
-                    .protocol(Protocol.HTTP_1_1)
-                    .code(nextCode)
-                    .message("Mock")
-                    .body(nextBody.toResponseBody("application/json".toMediaType()))
-                    .build()
-            }
-            .build()
-        val provider = HttpEmailOtpProvider("https://otp.example.org", mockClient)
-
-        // 503 -> NotConfigured
-        assertTrue(provider.sendOtp("a@example.com") is EmailOtpSendResult.NotConfigured)
-
-        // 200 -> Sent with 300s default expiry
-        nextCode = 200
-        nextBody = """{"sent":true}"""
-        val sent = provider.sendOtp("a@example.com") as EmailOtpSendResult.Sent
-        assertEquals(300, sent.expiresInSeconds)
-        assertEquals(60, sent.cooldownSeconds)
-
-        // 429 -> Cooldown
-        nextCode = 429
-        nextBody = """{"sent":false,"retryAfterSeconds":45,"message":"Wait 45s"}"""
-        val cooldown = provider.sendOtp("a@example.com") as EmailOtpSendResult.Cooldown
-        assertEquals(45L, cooldown.retryAfterSeconds)
-
-        // 410 -> Expired (also covers reused challenge)
-        nextCode = 410
-        nextBody = """{"verified":false,"message":"Code already used"}"""
-        assertTrue(provider.verifyOtp("a@example.com", "123456") is EmailOtpVerifyResult.Expired)
-
-        // 200 verify -> Verified
-        nextCode = 200
-        nextBody = """{"verified":true,"message":"Email verified successfully."}"""
-        assertTrue(provider.verifyOtp("a@example.com", "123456") is EmailOtpVerifyResult.Verified)
-    }
-
-    @Test
-    fun registration_requiresVerifiedEmail_and18PlusConfirmation() = runBlocking {
-        val mgr = AdultModeSecurityManager(context, verifiedProvider, testOtpProvider()) { fakeNowMs }
-
-        // Blocked without email OTP verification
-        val unverified = mgr.registerProfileAndPin(
-            AdultRegistrationDraft("Owner", "1995-01-01", "owner@example.com", "749281", "749281", confirmAdult18Plus = true)
+        // Blank full name rejected
+        assertTrue(
+            mgr.registerProfileAndPin(
+                AdultRegistrationDraft("   ", "1995-01-01", "749281", "749281", confirmAdult18Plus = true)
+            ).isFailure
         )
-        assertTrue(unverified.isFailure)
 
-        // Verify email, then block without explicit 18+ confirmation
-        verifyEmail(mgr, "owner@example.com")
-        val noConfirm = mgr.registerProfileAndPin(
-            AdultRegistrationDraft("Owner", "1995-01-01", "owner@example.com", "749281", "749281", confirmAdult18Plus = false)
+        // Under-18 rejected
+        assertTrue(
+            mgr.registerProfileAndPin(
+                AdultRegistrationDraft("Minor", "2010-01-01", "749281", "749281", confirmAdult18Plus = true)
+            ).isFailure
         )
-        assertTrue(noConfirm.isFailure)
+
+        // Missing explicit 18+ declaration rejected
+        assertTrue(
+            mgr.registerProfileAndPin(
+                AdultRegistrationDraft("Owner", "1995-01-01", "749281", "749281", confirmAdult18Plus = false)
+            ).isFailure
+        )
         assertFalse(mgr.hasAnyAccountData())
+
+        // Weak PIN & mismatch rejected
+        assertTrue(
+            mgr.registerProfileAndPin(
+                AdultRegistrationDraft("Owner", "1995-01-01", "123456", "123456", confirmAdult18Plus = true)
+            ).isFailure
+        )
+        assertTrue(
+            mgr.registerProfileAndPin(
+                AdultRegistrationDraft("Owner", "1995-01-01", "749281", "749282", confirmAdult18Plus = true)
+            ).isFailure
+        )
+
+        // Valid simplified registration activates cleanly when legal age assurance is satisfied
+        val ok = mgr.registerProfileAndPin(
+            AdultRegistrationDraft("Owner", "1995-01-01", "749281", "749281", confirmAdult18Plus = true)
+        ).getOrThrow()
+        assertTrue(ok is AdultRegistrationOutcome.Activated)
+        assertTrue(mgr.isEnabled())
+        assertTrue(mgr.isSessionValid())
+        assertEquals("Owner", mgr.getAuthenticatedProfileSummary()?.fullName)
     }
 
     @Test
-    fun emailVerifiedAlone_doesNotProveAdulthood_andCreatesNoPermanentPendingState() = runBlocking {
-        val mgr = AdultModeSecurityManager(context, FailClosedAgeAssuranceProvider, testOtpProvider()) { fakeNowMs }
-        verifyEmail(mgr, "adult@example.com")
+    fun selfDeclarationAlone_doesNotProveAdulthood_andCreatesNoPermanentPendingState() {
+        val mgr = AdultModeSecurityManager(context, FailClosedAgeAssuranceProvider) { fakeNowMs }
 
         val res = mgr.registerProfileAndPin(
-            AdultRegistrationDraft("Adult User", "1994-05-10", "adult@example.com", "839204", "839204", confirmAdult18Plus = true)
+            AdultRegistrationDraft("Adult User", "1994-05-10", "839204", "839204", confirmAdult18Plus = true)
         ).getOrThrow()
 
         assertTrue(res is AdultRegistrationOutcome.EligibilityNotMet)
         val outcome = res as AdultRegistrationOutcome.EligibilityNotMet
-        assertTrue(outcome.emailVerified)
+        assertEquals(32, outcome.calculatedAge)
         assertTrue(outcome.retryable)
         assertFalse(mgr.isEnabled())
         assertFalse(mgr.isSessionValid())
@@ -226,19 +127,17 @@ class AdultModeModuleTest {
     }
 
     @Test
-    fun introFlag_disableKeepAccount_reEnableWithPin_andFullDelete() = runBlocking {
-        val mgr = AdultModeSecurityManager(context, verifiedProvider, testOtpProvider()) { fakeNowMs }
+    fun introFlag_disableKeepAccount_reEnableWithPin_andFullDelete() {
+        val mgr = AdultModeSecurityManager(context, verifiedProvider) { fakeNowMs }
         assertFalse(mgr.hasSeenIntro())
         mgr.markIntroSeen()
         assertTrue(mgr.hasSeenIntro())
 
-        verifyEmail(mgr, "owner@example.com")
         mgr.registerProfileAndPin(
-            AdultRegistrationDraft("Owner", "1992-03-10", "owner@example.com", "839204", "839204", confirmAdult18Plus = true)
+            AdultRegistrationDraft("Owner", "1992-03-10", "839204", "839204", confirmAdult18Plus = true)
         ).getOrThrow()
         assertTrue(mgr.isEnabled())
-        assertEquals("owner@example.com", mgr.getAuthenticatedProfileSummary()?.email)
-        assertTrue(mgr.getAuthenticatedProfileSummary()?.emailVerified == true)
+        assertEquals("Owner", mgr.getAuthenticatedProfileSummary()?.fullName)
 
         // Disable while keeping encrypted account
         mgr.disableModule(wipeIsolatedData = false, keepAccountForReenable = true).getOrThrow()
@@ -260,11 +159,29 @@ class AdultModeModuleTest {
     }
 
     @Test
-    fun categories_directoryLogoDescriptionEnabled_andSearchCrud() = runBlocking {
-        val mgr = AdultModeSecurityManager(context, verifiedProvider, testOtpProvider()) { fakeNowMs }
-        verifyEmail(mgr, "owner@example.com")
+    fun legacyStateWithEmailFields_unlocksWithoutErrorOrPendingBlock() {
+        val mgr = AdultModeSecurityManager(context, verifiedProvider) { fakeNowMs }
         mgr.registerProfileAndPin(
-            AdultRegistrationDraft("Owner", "1991-06-05", "owner@example.com", "948271", "948271", confirmAdult18Plus = true)
+            AdultRegistrationDraft("Legacy Owner", "1990-01-01", "839204", "839204", confirmAdult18Plus = true)
+        ).getOrThrow()
+        val stateFile = File(mgr.isolatedRootDir, "security_state.enc")
+        val existingJson = org.json.JSONObject(String(mgr.decryptBytes(stateFile.readBytes()), Charsets.UTF_8))
+        existingJson.put("email", "legacy@example.com")
+        existingJson.put("emailVerified", false)
+        existingJson.put("emailVerifiedAt", 0L)
+        stateFile.writeBytes(mgr.encryptBytes(existingJson.toString().toByteArray(Charsets.UTF_8)))
+
+        val restarted = AdultModeSecurityManager(context, verifiedProvider) { fakeNowMs }
+        assertTrue(restarted.isEnabled())
+        assertTrue(restarted.authenticate("839204") is AdultAuthResult.Success)
+        assertEquals("Legacy Owner", restarted.getAuthenticatedProfileSummary()?.fullName)
+    }
+
+    @Test
+    fun categories_directoryLogoDescriptionEnabled_andSearchCrud() {
+        val mgr = AdultModeSecurityManager(context, verifiedProvider) { fakeNowMs }
+        mgr.registerProfileAndPin(
+            AdultRegistrationDraft("Owner", "1991-06-05", "948271", "948271", confirmAdult18Plus = true)
         ).getOrThrow()
         val store = AdultIsolatedStore(mgr)
 
@@ -312,11 +229,10 @@ class AdultModeModuleTest {
     }
 
     @Test
-    fun bookmarksHistorySettings_andIsolatedDownloadExportWork() = runBlocking {
-        val mgr = AdultModeSecurityManager(context, verifiedProvider, testOtpProvider()) { fakeNowMs }
-        verifyEmail(mgr, "owner@example.com")
+    fun bookmarksHistorySettings_andIsolatedDownloadExportWork() {
+        val mgr = AdultModeSecurityManager(context, verifiedProvider) { fakeNowMs }
         mgr.registerProfileAndPin(
-            AdultRegistrationDraft("Owner", "1990-01-01", "owner@example.com", "739182", "739182", confirmAdult18Plus = true)
+            AdultRegistrationDraft("Owner", "1990-01-01", "739182", "739182", confirmAdult18Plus = true)
         ).getOrThrow()
         val store = AdultIsolatedStore(mgr)
 

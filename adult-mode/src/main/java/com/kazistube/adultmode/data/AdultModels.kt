@@ -83,12 +83,11 @@ data class AdultSecurityEvent(
 /**
  * Simplified Adult Mode registration draft.
  * Contains ONLY the required fields: Full Name, Date of Birth (used in memory only),
- * Email Address, Create PIN, Confirm PIN, and explicit 18+ confirmation.
+ * Create PIN, Confirm PIN, and explicit 18+ declaration.
  */
 data class AdultRegistrationDraft(
     val fullName: String,
     val dateOfBirthIso: String,
-    val email: String,
     val pin: String,
     val confirmPin: String,
     val confirmAdult18Plus: Boolean = false,
@@ -96,9 +95,6 @@ data class AdultRegistrationDraft(
 
 data class AdultProfileSummary(
     val fullName: String,
-    val email: String,
-    val emailVerified: Boolean,
-    val emailVerifiedAtMs: Long = 0L,
     val confirmAdult18Plus: Boolean = false,
 )
 
@@ -119,10 +115,9 @@ sealed class AdultAuthResult {
 }
 
 sealed class AdultRegistrationOutcome {
-    data class Activated(val sessionToken: String, val emailVerified: Boolean) : AdultRegistrationOutcome()
+    data class Activated(val sessionToken: String) : AdultRegistrationOutcome()
     data class EligibilityNotMet(
         val calculatedAge: Int,
-        val emailVerified: Boolean,
         val reason: String,
         val retryable: Boolean = true,
     ) : AdultRegistrationOutcome()

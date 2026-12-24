@@ -72,7 +72,7 @@ object FailClosedAgeAssuranceProvider : AgeAssuranceProvider {
             )
         }
         return AdultEligibilityResult.VerificationRequired(
-            "Email verification alone does not prove legal adulthood. Connect an eligible age-assurance provider to verify 18+ status, then tap Retry."
+            "Self-declared Date of Birth and 18+ confirmation alone do not prove legal adulthood. Complete eligible legal age verification to access Adult Mode, then tap Retry."
         )
     }
 }
@@ -110,17 +110,16 @@ object DeviceSupervisionChecker {
  * Hardened, fail-closed security manager for the isolated :adult-mode module.
  *
  * Simplified registration & security guarantees:
- * - Required fields: Full Name, Date of Birth (in-memory only), Email + 6-digit OTP, PIN, Confirm PIN.
- * - No Father's Name, NID, passport, or permanent PENDING VERIFY trap state.
+ * - Required fields: Full Name, Date of Birth (in-memory only), Create PIN, Confirm PIN, 18+ declaration.
+ * - No email verification, OTP, Father's Name, NID, passport, or permanent Pending Verify trap state.
  * - Separate Android Keystore AES-256-GCM key (`kazistube_adult_mode_key_v1`), StrongBox when available.
  * - Salted PBKDF2WithHmacSHA256 (210,000 iterations, 32-byte random salt, constant-time compare).
- * - Email OTP verification marks email as VERIFIED, never bypasses legal age assurance.
- * - Zero plaintext PINs, OTP codes, raw DOBs, or URLs saved or logged in audit events.
+ * - Self-declared age & PIN never bypass legal age assurance.
+ * - Zero plaintext PINs, raw DOBs, or URLs saved or logged in audit events.
  */
 class AdultModeSecurityManager(
     private val context: Context,
     private val ageProvider: AgeAssuranceProvider = FailClosedAgeAssuranceProvider,
-    private val emailOtpProvider: EmailOtpProvider = UnconfiguredEmailOtpProvider,
     private val clock: () -> Long = { System.currentTimeMillis() },
 ) {
     val isolatedRootDir: File by lazy {
@@ -142,20 +141,6 @@ class AdultModeSecurityManager(
     @Volatile
     private var lastActivityMs: Long = 0L
 
-    // In-memory OTP challenge tracking (never writes plaintext OTPs to disk)
-    @Volatile
-    private var pendingOtpEmail: String = ""
-    @Volatile
-    private var otpExpiresAtMs: Long = 0L
-    @Volatile
-    private var otpResendAllowedAtMs: Long = 0L
-    @Volatile
-    private var otpFailedAttempts: Int = 0
-    @Volatile
-    private var pendingVerifiedEmail: String = ""
-    @Volatile
-    private var pendingEmailVerifiedAtMs: Long = 0L
-
     @Volatile
     var keyInvalidatedError: String? = null
         private set
@@ -175,15 +160,9 @@ class AdultModeSecurityManager(
         val ageVerifiedAtMs: Long = 0L,
         val ageExpiresAtMs: Long = 0L,
         val fullName: String = "",
-        val email: String = "",
-        val emailVerified: Boolean = false,
-        val emailVerifiedAtMs: Long = 0L,
         val confirmAdult18Plus: Boolean = false,
         val events: List<AdultSecurityEvent> = emptyList(),
     )
-
-    val isEmailOtpConfigured: Boolean
-        get() = emailOtpProvider.isConfigured
 
     fun hasSeenIntro(): Boolean = readState()?.introSeen == true
 
@@ -220,9 +199,6 @@ class AdultModeSecurityManager(
         val state = readState() ?: return null
         return AdultProfileSummary(
             fullName = state.fullName,
-            email = state.email,
-            emailVerified = state.emailVerified,
-            emailVerifiedAtMs = state.emailVerifiedAtMs,
             confirmAdult18Plus = state.confirmAdult18Plus,
         )
     }
@@ -240,138 +216,8 @@ class AdultModeSecurityManager(
             touchSessionActivity()
             AdultProfileSummary(
                 fullName = cleanName,
-                email = updated.email,
-                emailVerified = updated.emailVerified,
-                emailVerifiedAtMs = updated.emailVerifiedAtMs,
                 confirmAdult18Plus = updated.confirmAdult18Plus,
             )
-        }
-    }
-
-    fun getOtpResendCooldownSeconds(): Long {
-        return ((otpResendAllowedAtMs - clock()) / 1000L).coerceAtLeast(0L)
-    }
-
-    fun isEmailVerifiedFor(rawEmail: String): Boolean {
-        val normalized = normalizeEmail(rawEmail) ?: return false
-        return pendingVerifiedEmail.equals(normalized, ignoreCase = true) && pendingEmailVerifiedAtMs > 0L
-    }
-
-    fun clearEmailVerification() {
-        pendingVerifiedEmail = ""
-        pendingEmailVerifiedAtMs = 0L
-        pendingOtpEmail = ""
-        otpExpiresAtMs = 0L
-        otpFailedAttempts = 0
-    }
-
-    suspend fun sendEmailOtp(rawEmail: String): EmailOtpSendResult {
-        val normalized = normalizeEmail(rawEmail)
-            ?: return EmailOtpSendResult.Failed("Enter a valid email address.", retryable = false)
-        val now = clock()
-        if (now < otpResendAllowedAtMs) {
-            val waitSec = ((otpResendAllowedAtMs - now) / 1000L).coerceAtLeast(1L)
-            return EmailOtpSendResult.Cooldown(
-                waitSec,
-                "Please wait ${waitSec}s before requesting another 6-digit code.",
-            )
-        }
-        if (pendingVerifiedEmail.isNotBlank() && !pendingVerifiedEmail.equals(normalized, ignoreCase = true)) {
-            clearEmailVerification()
-        }
-        val result = emailOtpProvider.sendOtp(normalized)
-        when (result) {
-            is EmailOtpSendResult.Sent -> {
-                pendingOtpEmail = normalized
-                otpExpiresAtMs = now + (result.expiresInSeconds * 1000L)
-                otpResendAllowedAtMs = now + (result.cooldownSeconds * 1000L)
-                otpFailedAttempts = 0
-                appendEvent("EMAIL_OTP_SENT")
-            }
-            is EmailOtpSendResult.Cooldown -> {
-                otpResendAllowedAtMs = now + (result.retryAfterSeconds * 1000L)
-            }
-            is EmailOtpSendResult.NotConfigured -> appendEvent("EMAIL_OTP_UNCONFIGURED")
-            is EmailOtpSendResult.Failed -> appendEvent("EMAIL_OTP_SEND_FAILED")
-        }
-        return result
-    }
-
-    suspend fun verifyEmailOtp(rawEmail: String, rawCode: String): EmailOtpVerifyResult {
-        val normalized = normalizeEmail(rawEmail)
-            ?: return EmailOtpVerifyResult.Failed("Enter a valid email address.", retryable = false)
-        val cleanCode = rawCode.trim()
-        if (!OTP_CODE_REGEX.matches(cleanCode)) {
-            return EmailOtpVerifyResult.InvalidCode(
-                (MAX_OTP_ATTEMPTS - otpFailedAttempts).coerceAtLeast(0),
-                "Enter the 6-digit verification code sent to your email.",
-            )
-        }
-        val now = clock()
-        if (pendingOtpEmail.isBlank() || !pendingOtpEmail.equals(normalized, ignoreCase = true)) {
-            return EmailOtpVerifyResult.Failed(
-                "Request a 6-digit verification code for this email address first.",
-                retryable = true,
-            )
-        }
-        if (otpExpiresAtMs in 1L..now) {
-            return EmailOtpVerifyResult.Expired(
-                "That 6-digit code has expired. Tap Resend OTP to get a new code."
-            )
-        }
-        if (otpFailedAttempts >= MAX_OTP_ATTEMPTS) {
-            return EmailOtpVerifyResult.LockedOut(
-                retryAfterSeconds = getOtpResendCooldownSeconds().coerceAtLeast(1L),
-                message = "Too many incorrect OTP attempts. Request a new 6-digit code to retry.",
-            )
-        }
-
-        val result = emailOtpProvider.verifyOtp(normalized, cleanCode)
-        return when (result) {
-            is EmailOtpVerifyResult.Verified -> {
-                pendingVerifiedEmail = normalized
-                pendingEmailVerifiedAtMs = now
-                pendingOtpEmail = ""
-                otpExpiresAtMs = 0L
-                otpFailedAttempts = 0
-                appendEvent("EMAIL_VERIFIED")
-                EmailOtpVerifyResult.Verified(
-                    email = normalized,
-                    verifiedAtMs = now,
-                    message = "Email VERIFIED. Complete your date of birth, 18+ confirmation, and PIN to continue.",
-                )
-            }
-            is EmailOtpVerifyResult.InvalidCode -> {
-                otpFailedAttempts++
-                val remaining = (MAX_OTP_ATTEMPTS - otpFailedAttempts).coerceAtLeast(0)
-                appendEvent("EMAIL_OTP_INVALID")
-                if (remaining == 0) {
-                    EmailOtpVerifyResult.LockedOut(
-                        retryAfterSeconds = getOtpResendCooldownSeconds().coerceAtLeast(1L),
-                        message = "Too many incorrect OTP attempts. Tap Resend OTP for a new code.",
-                    )
-                } else {
-                    EmailOtpVerifyResult.InvalidCode(
-                        remainingAttempts = remaining,
-                        message = "Incorrect 6-digit code. $remaining attempt(s) remaining.",
-                    )
-                }
-            }
-            is EmailOtpVerifyResult.Expired -> {
-                pendingOtpEmail = ""
-                otpExpiresAtMs = 0L
-                appendEvent("EMAIL_OTP_EXPIRED")
-                result
-            }
-            is EmailOtpVerifyResult.LockedOut -> {
-                otpFailedAttempts = MAX_OTP_ATTEMPTS
-                appendEvent("EMAIL_OTP_LOCKED")
-                result
-            }
-            is EmailOtpVerifyResult.Failed -> {
-                appendEvent("EMAIL_OTP_VERIFY_FAILED")
-                result
-            }
         }
     }
 
@@ -502,13 +348,12 @@ class AdultModeSecurityManager(
     /**
      * Completes simplified Adult Mode registration:
      * 1. Denies supervised/restricted devices immediately.
-     * 2. Validates Full Name & valid Email Address.
-     * 3. Requires Email OTP to be VERIFIED for that exact email address.
-     * 4. Validates declared Date of Birth strictly in memory (raw DOB never persisted) and denies under-18.
-     * 5. Requires explicit 18+ confirmation checkbox.
-     * 6. Validates PIN strength & matching confirmation.
-     * 7. Checks applicable legal age-assurance requirements — email verification alone NEVER activates Adult Mode.
-     * 8. Does NOT create a broken permanent pending state when age assurance is not met.
+     * 2. Validates Full Name.
+     * 3. Validates declared Date of Birth strictly in memory (raw DOB never persisted) and denies under-18.
+     * 4. Requires explicit 18+ declaration checkbox.
+     * 5. Validates PIN strength & matching confirmation.
+     * 6. Enforces applicable legal age-assurance requirements before granting access.
+     * 7. Never persists a broken permanent Pending Verify state when age assurance is not met.
      */
     fun registerProfileAndPin(draft: AdultRegistrationDraft): Result<AdultRegistrationOutcome> {
         val supervision = DeviceSupervisionChecker.check(context)
@@ -519,11 +364,6 @@ class AdultModeSecurityManager(
         val cleanName = draft.fullName.trim().take(80)
         if (cleanName.isBlank()) {
             return Result.failure(IllegalArgumentException("Please enter your Full Name."))
-        }
-        val normalizedEmail = normalizeEmail(draft.email)
-            ?: return Result.failure(IllegalArgumentException("Please enter a valid Email Address."))
-        if (!isEmailVerifiedFor(normalizedEmail)) {
-            return Result.failure(IllegalStateException("Verify your email address with the 6-digit OTP code before continuing."))
         }
         val age = calculateAgeYears(draft.dateOfBirthIso.trim(), clock())
             ?: return Result.failure(IllegalArgumentException("Select a valid Date of Birth in YYYY-MM-DD format."))
@@ -565,9 +405,6 @@ class AdultModeSecurityManager(
                 failedAttempts = 0,
                 lockoutUntilMs = 0L,
                 fullName = cleanName,
-                email = normalizedEmail,
-                emailVerified = true,
-                emailVerifiedAtMs = pendingEmailVerifiedAtMs,
                 confirmAdult18Plus = true,
             )
             val writeRes = writeState(updated)
@@ -578,7 +415,6 @@ class AdultModeSecurityManager(
             Result.success(
                 AdultRegistrationOutcome.Activated(
                     sessionToken = startFreshSession(updated.sessionTimeoutSec),
-                    emailVerified = true,
                 )
             )
         } else {
@@ -593,7 +429,6 @@ class AdultModeSecurityManager(
             Result.success(
                 AdultRegistrationOutcome.EligibilityNotMet(
                     calculatedAge = age,
-                    emailVerified = true,
                     reason = reason,
                     retryable = true,
                 )
@@ -846,7 +681,6 @@ class AdultModeSecurityManager(
         keepAccountForReenable: Boolean = false,
     ): Result<Unit> {
         lockSession("MODULE_DISABLED")
-        clearEmailVerification()
         val existing = readState()
         if (wipeIsolatedData) {
             runCatching {
@@ -872,8 +706,6 @@ class AdultModeSecurityManager(
 
     fun emergencyResetAndWipe() {
         lockSession("ACCOUNT_DELETED")
-        clearEmailVerification()
-        otpResendAllowedAtMs = 0L
         runCatching {
             isolatedRootDir.listFiles()?.forEach { child ->
                 if (child.name != ".nomedia") child.deleteRecursively()
@@ -958,9 +790,6 @@ class AdultModeSecurityManager(
                 ageVerifiedAtMs = o.optLong("ageAt", 0L),
                 ageExpiresAtMs = o.optLong("ageExp", 0L),
                 fullName = o.optString("fullName", ""),
-                email = o.optString("email", ""),
-                emailVerified = o.optBoolean("emailVerified", false),
-                emailVerifiedAtMs = o.optLong("emailVerifiedAt", 0L),
                 confirmAdult18Plus = o.optBoolean("adult18Ok", false),
                 events = events,
             )
@@ -999,9 +828,6 @@ class AdultModeSecurityManager(
                 put("ageAt", state.ageVerifiedAtMs)
                 put("ageExp", state.ageExpiresAtMs)
                 put("fullName", state.fullName)
-                put("email", state.email)
-                put("emailVerified", state.emailVerified)
-                put("emailVerifiedAt", state.emailVerifiedAtMs)
                 put("adult18Ok", state.confirmAdult18Plus)
                 put("events", eventsArr)
             }.toString()
@@ -1083,17 +909,7 @@ class AdultModeSecurityManager(
         const val DEFAULT_PBKDF2_ITERATIONS = 210_000
         const val DEFAULT_TIMEOUT_SEC = 120
         const val MAX_TIMEOUT_SEC = 300
-        const val MAX_OTP_ATTEMPTS = 5
         private const val MAX_EVENT_LOG = 50
-
-        private val EMAIL_REGEX = Regex("^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,63}$")
-        private val OTP_CODE_REGEX = Regex("^[0-9]{6}$")
-
-        fun normalizeEmail(rawEmail: String): String? {
-            val clean = rawEmail.trim().lowercase()
-            if (clean.length > 160 || !EMAIL_REGEX.matches(clean)) return null
-            return clean
-        }
 
         fun calculateAgeYears(dobIso: String, nowMs: Long = System.currentTimeMillis()): Int? {
             val match = Regex("^(\\d{4})-(\\d{2})-(\\d{2})$").matchEntire(dobIso.trim()) ?: return null

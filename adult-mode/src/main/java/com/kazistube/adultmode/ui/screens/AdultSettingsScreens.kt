@@ -144,27 +144,8 @@ internal fun AdultSettingsScreen(
                                 text = profile?.fullName?.ifBlank { "Adult Mode Owner" } ?: "Adult Mode Owner",
                                 fontWeight = FontWeight.SemiBold,
                             )
-                            if (!profile?.email.isNullOrBlank()) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Text(
-                                        text = profile?.email.orEmpty(),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                    if (profile?.emailVerified == true) {
-                                        AdultBadgePill(
-                                            label = "VERIFIED",
-                                            containerColor = AdultEmeraldContainer,
-                                            contentColor = AdultEmerald,
-                                        )
-                                    }
-                                }
-                            }
                             Text(
-                                text = "Raw DOB & OTP are never stored",
+                                text = "Raw Date of Birth is never stored",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
