@@ -31,11 +31,13 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AudioFile
+import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Clear
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Lock
@@ -141,6 +143,8 @@ fun HomeScreen(
     onOpenGallery: () -> Unit,
     onOpenFileManager: () -> Unit,
     onOpenPrivateStore: () -> Unit,
+    onOpenBookmarks: () -> Unit = {},
+    onOpenHistory: () -> Unit = {},
     onOpenSettings: () -> Unit,
     onOpenFile: (DownloadEntity) -> Unit,
     onShareFile: (DownloadEntity) -> Unit,
@@ -319,6 +323,76 @@ fun HomeScreen(
                             .testTag("home_search_input"),
                     )
 
+                    // Direct quick actions: Paste URL, Open Browser, Detect Video
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FilledTonalButton(
+                            onClick = {
+                                val pasted = clipboard.getText()?.text?.trim().orEmpty()
+                                if (pasted.isNotBlank()) {
+                                    query = pasted
+                                }
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("home_action_paste_url"),
+                        ) {
+                            Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Paste URL", style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        FilledTonalButton(
+                            onClick = {
+                                if (trimmedQuery.isNotBlank()) {
+                                    onOpenUrlInBrowser(trimmedQuery)
+                                } else {
+                                    onOpenBrowserTab()
+                                }
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("home_action_open_browser"),
+                        ) {
+                            Icon(Icons.Rounded.Language, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Open Browser", style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        Button(
+                            onClick = {
+                                val candidate = if (looksLikeUrl) {
+                                    if (trimmedQuery.startsWith("http", true)) trimmedQuery else "https://$trimmedQuery"
+                                } else {
+                                    val pasted = clipboard.getText()?.text?.trim().orEmpty()
+                                    UrlAndFormatUtils.extractFirstUrlFromText(pasted).orEmpty()
+                                }
+                                if (candidate.isNotBlank() && UrlAndFormatUtils.isSafeWebUrl(candidate)) {
+                                    query = candidate
+                                    onDetectDirectLink(candidate)
+                                } else {
+                                    onOpenBrowserTab()
+                                }
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("home_action_detect_video"),
+                        ) {
+                            Icon(Icons.Rounded.Radar, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Detect Video", style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+
                     // Smart live suggestions dropdown when typing
                     AnimatedVisibility(visible = trimmedQuery.isNotBlank(), enter = fadeIn(), exit = fadeOut()) {
                         Surface(
@@ -419,6 +493,13 @@ fun HomeScreen(
                         WorkspaceTile("Files", Icons.Rounded.FolderOpen, EmeraldSuccess, onOpenFileManager, "home_tile_files", Modifier.weight(1f))
                         WorkspaceTile("Private Vault", Icons.Rounded.Lock, Color(0xFFF59E0B), onOpenPrivateStore, "home_tile_vault", Modifier.weight(1f))
                         WorkspaceTile("Settings", Icons.Rounded.Settings, Color(0xFF94A3B8), onOpenSettings, "home_tile_settings", Modifier.weight(1f))
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        WorkspaceTile("Bookmarks", Icons.Rounded.Bookmark, Color(0xFFA855F7), onOpenBookmarks, "home_tile_bookmarks", Modifier.weight(1f))
+                        WorkspaceTile("History", Icons.Rounded.History, Color(0xFF38BDF8), onOpenHistory, "home_tile_history", Modifier.weight(1f))
                     }
                 }
             }

@@ -263,6 +263,10 @@ class VaultCryptoManager(private val context: Context) {
                     Arrays.fill(buffer, 0)
                 }
             }
+            if (!outFile.exists() || (item.sizeBytes > 0L && outFile.length() == 0L)) {
+                outFile.delete()
+                throw IOException("Decrypted preview is empty. The encryption key or file may be corrupted.")
+            }
             outFile
         }
     }

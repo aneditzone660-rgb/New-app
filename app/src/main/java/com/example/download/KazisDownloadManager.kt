@@ -17,6 +17,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -447,7 +448,15 @@ class KazisDownloadManager(
                     location = entity.locationEnum,
                     safTreeUri = settings.defaultTreeUri,
                 )
-                repository.markDownloadCompleted(entity.id, saved.filePath, saved.contentUri, saved.finalSize)
+                repository.markDownloadCompleted(
+                    id = entity.id,
+                    filePath = saved.filePath,
+                    contentUri = saved.contentUri,
+                    finalBytes = saved.finalSize,
+                    fileName = correctedFileName,
+                    mimeType = correctedMime,
+                    formatLabel = realContainer?.formatLabel ?: entity.formatLabel,
+                )
                 _notificationSnapshot.value = _notificationSnapshot.value.copy(
                     lastCompletedId = entity.id,
                     lastCompletedTitle = entity.title,
@@ -473,7 +482,7 @@ class KazisDownloadManager(
         }
     }
 
-    private suspend fun downloadHlsStream(entity: DownloadEntity) {
+    private suspend fun downloadHlsStream(entity: DownloadEntity, allowPlaylistRefresh: Boolean = true) {
         val tempFile = DownloadStorageHelper.getTempFile(context, entity.id, entity.fileName)
         try {
             repository.updateDownloadProgress(
@@ -486,30 +495,43 @@ class KazisDownloadManager(
                 supportsResume = false,
             )
 
-            val manifestText = extractorEngine.fetchText(entity.mediaUrl, entity.sourcePageUrl, maxBytes = 1_000_000)
-                ?: throw IOException("Could not fetch HLS playlist (server may have blocked or expired the link).")
+            // Use fetchTextWithFinalUrl so relative segment URIs resolve against the ACTUAL
+            // post-redirect CDN URL instead of a stale pre-redirect URL (prevents HTTP 404).
+            val fetchedManifest = extractorEngine.fetchTextWithFinalUrl(
+                entity.mediaUrl,
+                entity.sourcePageUrl,
+                maxBytes = 1_500_000,
+            ) ?: throw IOException("Could not fetch HLS playlist (server may have blocked or expired the link).")
 
             val targetMediaPlaylistUrl: String
             val mediaManifestText: String
-            if (manifestText.contains("#EXT-X-STREAM-INF:")) {
-                val master = ManifestParsers.parseHlsPlaylist(manifestText, entity.mediaUrl)
+            if (fetchedManifest.body.contains("#EXT-X-STREAM-INF:")) {
+                val master = ManifestParsers.parseHlsPlaylist(fetchedManifest.body, fetchedManifest.finalUrl)
                 if (master.isEncrypted) throw IOException("Encrypted HLS stream — cannot download.")
-                val chosen = master.formats.firstOrNull { !it.isDrmProtected }
+                val downloadable = master.formats.filter { !it.isDrmProtected }
+                val chosen = downloadable.firstOrNull {
+                    it.resolutionLabel.equals(entity.resolutionLabel, ignoreCase = true)
+                } ?: downloadable.firstOrNull()
                     ?: throw IOException("No downloadable variants found in HLS playlist.")
-                targetMediaPlaylistUrl = chosen.url
-                mediaManifestText = extractorEngine.fetchText(targetMediaPlaylistUrl, entity.sourcePageUrl, maxBytes = 1_000_000)
-                    ?: throw IOException("Could not load selected HLS variant playlist.")
+
+                val fetchedVariant = extractorEngine.fetchTextWithFinalUrl(
+                    chosen.url,
+                    entity.sourcePageUrl.ifBlank { fetchedManifest.finalUrl },
+                    maxBytes = 1_500_000,
+                ) ?: throw IOException("Could not load selected HLS variant playlist.")
+                targetMediaPlaylistUrl = fetchedVariant.finalUrl
+                mediaManifestText = fetchedVariant.body
             } else {
-                targetMediaPlaylistUrl = entity.mediaUrl
-                mediaManifestText = manifestText
+                targetMediaPlaylistUrl = fetchedManifest.finalUrl
+                mediaManifestText = fetchedManifest.body
             }
 
             val parsed = ManifestParsers.parseHlsMediaPlaylist(mediaManifestText, targetMediaPlaylistUrl)
             if (parsed.isEncrypted) throw IOException("This HLS stream is encrypted (EXT-X-KEY). KazisTube does not bypass DRM.")
             if (parsed.isLive) throw IOException("Live HLS streams cannot be downloaded as finite files.")
-            if (parsed.segmentUrls.isEmpty()) throw IOException("No video segments found in HLS playlist.")
+            if (parsed.segments.isEmpty()) throw IOException("No video segments found in HLS playlist.")
 
-            val totalSegments = parsed.segmentUrls.size
+            val totalSegments = parsed.segments.size
             var downloadedBytes = 0L
             val startTime = System.currentTimeMillis()
             val buffer = ByteArray(32 * 1024)
@@ -517,16 +539,17 @@ class KazisDownloadManager(
             FileOutputStream(tempFile, false).use { out ->
                 // If playlist uses fragmented MP4 (#EXT-X-MAP), download & prepend init segment first
                 // so the output file has valid track headers instead of playing as a black screen.
-                var isFmp4 = false
                 if (!parsed.initSegmentUrl.isNullOrBlank()) {
-                    isFmp4 = true
                     val initReq = Request.Builder()
                         .url(parsed.initSegmentUrl)
                         .get()
-                        .apply { extractorEngine.applyPermittedHeaders(this, parsed.initSegmentUrl, targetMediaPlaylistUrl) }
+                        .apply {
+                            extractorEngine.applyPermittedHeaders(this, parsed.initSegmentUrl, targetMediaPlaylistUrl)
+                            parsed.initSegmentRangeHeader?.let { header("Range", it) }
+                        }
                         .build()
                     okHttpClient.newCall(initReq).execute().use { resp ->
-                        if (!resp.isSuccessful) {
+                        if (!resp.isSuccessful && resp.code != 206) {
                             throw IOException("Failed to fetch HLS init segment (HTTP ${resp.code}).")
                         }
                         resp.body?.byteStream()?.use { stream ->
@@ -535,40 +558,94 @@ class KazisDownloadManager(
                     }
                 }
 
-                for ((index, segmentUrl) in parsed.segmentUrls.withIndex()) {
+                for ((index, segment) in parsed.segments.withIndex()) {
                     if (cancelFlags[entity.id] == true) throw CancellationException("Cancelled")
                     if (pauseFlags[entity.id] == true) throw CancellationException("Paused")
 
-                    val req = Request.Builder()
-                        .url(segmentUrl)
-                        .get()
-                        .apply { extractorEngine.applyPermittedHeaders(this, segmentUrl, targetMediaPlaylistUrl) }
-                        .build()
+                    var attempt = 0
+                    var segmentSucceeded = false
+                    var lastHttpStatus = 0
+                    var lastError: IOException? = null
 
-                    okHttpClient.newCall(req).execute().use { resp ->
-                        if (!resp.isSuccessful) {
-                            throw IOException(
-                                "HLS segment ${index + 1}/$totalSegments failed: " +
-                                    NetworkConnectivityHelper.describeHttpDownloadError(resp.code)
-                            )
-                        }
-                        val input = resp.body?.byteStream() ?: throw IOException("Empty HLS segment")
-                        input.use { stream ->
-                            var checkedHeader = false
-                            while (true) {
-                                if (cancelFlags[entity.id] == true) throw CancellationException("Cancelled")
-                                val read = stream.read(buffer)
-                                if (read == -1) break
-                                if (!checkedHeader) {
-                                    checkedHeader = true
-                                    if (!MediaIntegrityValidator.isValidHlsSegmentHeader(buffer, read)) {
-                                        throw IOException("HLS segment ${index + 1} returned invalid or HTML error data.")
+                    while (attempt < 3 && !segmentSucceeded) {
+                        if (cancelFlags[entity.id] == true) throw CancellationException("Cancelled")
+                        if (pauseFlags[entity.id] == true) throw CancellationException("Paused")
+                        attempt++
+
+                        val req = Request.Builder()
+                            .url(segment.url)
+                            .get()
+                            .apply {
+                                extractorEngine.applyPermittedHeaders(this, segment.url, targetMediaPlaylistUrl)
+                                segment.httpRangeHeader?.let { header("Range", it) }
+                            }
+                            .build()
+
+                        try {
+                            okHttpClient.newCall(req).execute().use { resp ->
+                                lastHttpStatus = resp.code
+                                if (!resp.isSuccessful && resp.code != 206) {
+                                    val isTransient = resp.code == 429 || resp.code in 500..599
+                                    if (isTransient && attempt < 3) {
+                                        delay(500L * attempt)
+                                        return@use
+                                    }
+                                    // Permanent 404/401/403/410 on segment 1: try one fresh playlist re-extraction
+                                    if (index == 0 && allowPlaylistRefresh &&
+                                        resp.code in listOf(401, 403, 404, 410) &&
+                                        entity.sourcePageUrl != entity.mediaUrl &&
+                                        UrlAndFormatUtils.isSafeWebUrl(entity.sourcePageUrl)
+                                    ) {
+                                        val settings = repository.getSettings()
+                                        val freshUrl = extractorEngine.refreshExpiredUrl(
+                                            sourcePageUrl = entity.sourcePageUrl,
+                                            preferredResolution = entity.resolutionLabel,
+                                            backendUrl = settings.extractorBackendUrl,
+                                        )
+                                        if (!freshUrl.isNullOrBlank() && freshUrl != entity.mediaUrl) {
+                                            tempFile.delete()
+                                            repository.refreshDownloadMediaUrl(entity.id, freshUrl)
+                                            val refreshed = repository.getDownload(entity.id) ?: return
+                                            downloadHlsStream(refreshed, allowPlaylistRefresh = false)
+                                            return
+                                        }
+                                    }
+                                    throw IOException(
+                                        "HLS segment ${index + 1}/$totalSegments failed: " +
+                                            NetworkConnectivityHelper.describeHttpDownloadError(resp.code)
+                                    )
+                                }
+
+                                val input = resp.body?.byteStream() ?: throw IOException("Empty HLS segment")
+                                input.use { stream ->
+                                    var checkedHeader = false
+                                    while (true) {
+                                        if (cancelFlags[entity.id] == true) throw CancellationException("Cancelled")
+                                        val read = stream.read(buffer)
+                                        if (read == -1) break
+                                        if (!checkedHeader) {
+                                            checkedHeader = true
+                                            if (!MediaIntegrityValidator.isValidHlsSegmentHeader(buffer, read)) {
+                                                throw IOException("HLS segment ${index + 1} returned invalid or HTML error data.")
+                                            }
+                                        }
+                                        out.write(buffer, 0, read)
+                                        downloadedBytes += read
                                     }
                                 }
-                                out.write(buffer, 0, read)
-                                downloadedBytes += read
+                                segmentSucceeded = true
                             }
+                        } catch (ioe: IOException) {
+                            lastError = ioe
+                            val isPermanentHttp = lastHttpStatus in listOf(400, 401, 403, 404, 410)
+                            if (isPermanentHttp || attempt >= 3) {
+                                throw ioe
+                            }
+                            delay(500L * attempt)
                         }
+                    }
+                    if (!segmentSucceeded) {
+                        throw lastError ?: IOException("HLS segment ${index + 1}/$totalSegments failed.")
                     }
 
                     val done = index + 1
@@ -594,11 +671,7 @@ class KazisDownloadManager(
                         speedBytesPerSec = speed,
                     )
                 }
-
-                // Update container hint for fMP4 HLS downloads
-                if (isFmp4) {
-                    out.flush()
-                }
+                out.flush()
             }
 
             // Validate assembled HLS file before marking COMPLETED
@@ -628,7 +701,15 @@ class KazisDownloadManager(
                 location = entity.locationEnum,
                 safTreeUri = settings.defaultTreeUri,
             )
-            repository.markDownloadCompleted(entity.id, saved.filePath, saved.contentUri, saved.finalSize)
+            repository.markDownloadCompleted(
+                id = entity.id,
+                filePath = saved.filePath,
+                contentUri = saved.contentUri,
+                finalBytes = saved.finalSize,
+                fileName = outName,
+                mimeType = outMime,
+                formatLabel = realContainer?.formatLabel ?: entity.formatLabel,
+            )
             _notificationSnapshot.value = _notificationSnapshot.value.copy(
                 lastCompletedId = entity.id,
                 lastCompletedTitle = entity.title,

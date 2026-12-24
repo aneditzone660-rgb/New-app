@@ -169,6 +169,8 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
     val galleryFavoriteUris by viewModel.galleryFavoriteUris.collectAsStateWithLifecycle()
     val vaultItems by viewModel.vaultItems.collectAsStateWithLifecycle()
     val isVaultUnlocked by viewModel.isVaultUnlocked.collectAsStateWithLifecycle()
+    val isVaultImporting by viewModel.isVaultImporting.collectAsStateWithLifecycle()
+    val galleryRefreshKey by viewModel.galleryRefreshKey.collectAsStateWithLifecycle()
     val savedFolders by viewModel.savedFolders.collectAsStateWithLifecycle()
     val storageStats by viewModel.storageStats.collectAsStateWithLifecycle()
 
@@ -307,9 +309,13 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
                                 vaultCrypto = viewModel.vaultCrypto,
                                 items = vaultItems,
                                 isUnlocked = isVaultUnlocked,
+                                isImporting = isVaultImporting,
                                 biometricEnabled = settings.biometricEnabled,
                                 onUnlockSuccess = viewModel::unlockVault,
                                 onLockVault = viewModel::lockVault,
+                                onBeforeSystemPicker = viewModel::suppressAutoLockForSystemPicker,
+                                onImportUri = viewModel::importVaultFile,
+                                onExportUri = viewModel::exportVaultFile,
                                 onImportCompleted = viewModel::onVaultItemImported,
                                 onRenameItem = viewModel::renameVaultItem,
                                 onDeleteItem = viewModel::deleteVaultItem,
@@ -363,6 +369,8 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
                                     onOpenGallery = { viewModel.selectTab(MainNavTab.GALLERY) },
                                     onOpenFileManager = { viewModel.openOverlay(ActiveOverlay.FILE_MANAGER) },
                                     onOpenPrivateStore = { viewModel.openOverlay(ActiveOverlay.PRIVATE_STORE) },
+                                    onOpenBookmarks = { viewModel.openOverlay(ActiveOverlay.BOOKMARKS) },
+                                    onOpenHistory = { viewModel.openOverlay(ActiveOverlay.HISTORY) },
                                     onOpenSettings = { viewModel.selectTab(MainNavTab.SETTINGS) },
                                     onOpenFile = { entity -> openDownloadedFile(context, entity, viewModel) },
                                     onShareFile = { entity -> shareDownloadedFile(context, entity, viewModel) },
@@ -418,6 +426,8 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
                                     albumItems = galleryAlbumItems,
                                     favoriteUris = galleryFavoriteUris,
                                     sortMode = gallerySortMode,
+                                    completedDownloads = allDownloads,
+                                    refreshTrigger = galleryRefreshKey,
                                     onChangeSortMode = viewModel::setGallerySortMode,
                                     onToggleFavorite = viewModel::toggleGalleryFavorite,
                                     onCreateAlbum = viewModel::createGalleryAlbum,

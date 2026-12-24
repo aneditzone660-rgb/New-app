@@ -3,6 +3,7 @@ package com.example.download
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -121,6 +122,9 @@ object DownloadStorageHelper {
                 val dest = uniqueFile(destDir, fileName)
                 tempFile.copyTo(dest, overwrite = true)
                 tempFile.delete()
+                runCatching {
+                    MediaScannerConnection.scanFile(context, arrayOf(dest.absolutePath), arrayOf(mimeType), null)
+                }
                 val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", dest)
                 return SavedFileResult(
                     filePath = dest.absolutePath,

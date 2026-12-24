@@ -4,9 +4,12 @@ import android.Manifest
 import android.content.ContentUris
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
+import android.util.Size
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -179,6 +182,59 @@ object MediaStoreGalleryLoader {
             }
         }
         return list
+    }
+
+    suspend fun loadThumbnailBitmap(
+        context: Context,
+        uriString: String,
+        isVideo: Boolean,
+        durationMs: Long = 0L,
+        sizePx: Int = 360,
+    ): Bitmap? = withContext(Dispatchers.IO) {
+        val uri = runCatching { Uri.parse(uriString) }.getOrNull() ?: return@withContext null
+
+        // 1. Android 10+ native MediaStore thumbnail loader (fastest & respects EXIF/rotation)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val nativeThumb = runCatching {
+                context.contentResolver.loadThumbnail(uri, Size(sizePx, sizePx), null)
+            }.getOrNull()
+            if (nativeThumb != null) return@withContext nativeThumb
+        }
+
+        // 2. Fallback: MediaMetadataRetriever for videos (tries 10% mark, then 1s, then sync frame)
+        if (isVideo) {
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(context, uri)
+                val targetUs = when {
+                    durationMs > 2_000L -> (durationMs * 100L).coerceAtLeast(1_000_000L) // 10% in microseconds
+                    durationMs > 0L -> (durationMs * 500L)
+                    else -> 1_000_000L
+                }
+                val frame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    retriever.getScaledFrameAtTime(
+                        targetUs,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                        sizePx,
+                        sizePx,
+                    ) ?: retriever.getScaledFrameAtTime(
+                        0L,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                        sizePx,
+                        sizePx,
+                    )
+                } else {
+                    retriever.getFrameAtTime(targetUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                }
+                if (frame != null) return@withContext frame
+            } catch (_: Exception) {
+                // Handled by graceful UI fallback
+            } finally {
+                runCatching { retriever.release() }
+            }
+        }
+        null
     }
 
     fun deleteMediaUri(context: Context, uriString: String): Boolean {

@@ -27,6 +27,12 @@ data class MediaProbeInfo(
     val statusCode: Int,
 )
 
+data class FetchedText(
+    val finalUrl: String,
+    val body: String,
+    val statusCode: Int = 200,
+)
+
 /**
  * Safely bridges authorized WebView session cookies into OkHttp so direct media
  * links served behind session-bound CDNs do not fail unnecessarily with HTTP 403.
@@ -202,15 +208,15 @@ class MediaExtractorEngine(
 
         // 1. HLS Playlist (.m3u8)
         if (UrlAndFormatUtils.isHlsUrl(mediaUrl)) {
-            val text = fetchText(mediaUrl, sourcePageUrl, maxBytes = 512_000)
-            if (text != null && text.contains("#EXTM3U")) {
-                val parsed = ManifestParsers.parseHlsPlaylist(text, mediaUrl)
+            val fetched = fetchTextWithFinalUrl(mediaUrl, sourcePageUrl, maxBytes = 512_000)
+            if (fetched != null && fetched.body.contains("#EXTM3U")) {
+                val parsed = ManifestParsers.parseHlsPlaylist(fetched.body, fetched.finalUrl)
                 if (parsed.formats.isNotEmpty()) {
                     return@withContext DetectedMedia(
                         id = normalizedId,
                         title = resolvedTitle,
                         sourcePageUrl = sourcePageUrl,
-                        primaryUrl = mediaUrl,
+                        primaryUrl = fetched.finalUrl,
                         thumbnailUrl = thumbnailUrl,
                         kind = if (parsed.isEncrypted) MediaKind.DRM_PROTECTED else MediaKind.HLS_STREAM,
                         source = source,
@@ -251,14 +257,14 @@ class MediaExtractorEngine(
 
         // 2. MPEG-DASH Manifest (.mpd)
         if (UrlAndFormatUtils.isDashUrl(mediaUrl)) {
-            val text = fetchText(mediaUrl, sourcePageUrl, maxBytes = 512_000)
-            if (text != null && text.contains("<MPD", ignoreCase = true)) {
-                val parsed = ManifestParsers.parseDashManifest(text, mediaUrl)
+            val fetched = fetchTextWithFinalUrl(mediaUrl, sourcePageUrl, maxBytes = 512_000)
+            if (fetched != null && fetched.body.contains("<MPD", ignoreCase = true)) {
+                val parsed = ManifestParsers.parseDashManifest(fetched.body, fetched.finalUrl)
                 return@withContext DetectedMedia(
                     id = normalizedId,
                     title = resolvedTitle,
                     sourcePageUrl = sourcePageUrl,
-                    primaryUrl = mediaUrl,
+                    primaryUrl = fetched.finalUrl,
                     thumbnailUrl = thumbnailUrl,
                     kind = if (parsed.isDrmProtected) MediaKind.DRM_PROTECTED else MediaKind.DASH_STREAM,
                     source = source,
@@ -448,6 +454,9 @@ class MediaExtractorEngine(
     }
 
     suspend fun fetchText(url: String, referer: String? = null, maxBytes: Int = 512_000): String? =
+        fetchTextWithFinalUrl(url, referer, maxBytes)?.body
+
+    suspend fun fetchTextWithFinalUrl(url: String, referer: String? = null, maxBytes: Int = 512_000): FetchedText? =
         withContext(Dispatchers.IO) {
             runCatching {
                 val req = Request.Builder()
@@ -461,7 +470,11 @@ class MediaExtractorEngine(
                     source.request(maxBytes.toLong())
                     val buffer = source.buffer
                     val readLen = minOf(buffer.size, maxBytes.toLong())
-                    buffer.snapshot(readLen.toInt()).utf8()
+                    FetchedText(
+                        finalUrl = resp.request.url.toString(),
+                        body = buffer.snapshot(readLen.toInt()).utf8(),
+                        statusCode = resp.code,
+                    )
                 }
             }.getOrNull()
         }

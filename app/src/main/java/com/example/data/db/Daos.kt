@@ -76,6 +76,7 @@ interface DownloadDao {
 
     @Query(
         "UPDATE downloads SET status = 'COMPLETED', filePath = :filePath, contentUri = :contentUri, " +
+            "fileName = :fileName, mimeType = :mimeType, formatLabel = :formatLabel, " +
             "downloadedBytes = :finalBytes, totalBytes = :finalBytes, speedBytesPerSec = 0, etaSeconds = 0, " +
             "errorMessage = NULL, lastHttpCode = 200, completedAt = :now, updatedAt = :now WHERE id = :id"
     )
@@ -84,6 +85,9 @@ interface DownloadDao {
         filePath: String,
         contentUri: String,
         finalBytes: Long,
+        fileName: String,
+        mimeType: String,
+        formatLabel: String,
         now: Long = System.currentTimeMillis(),
     )
 

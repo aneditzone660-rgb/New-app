@@ -10,12 +10,25 @@ import org.xmlpull.v1.XmlPullParserFactory
 import java.io.StringReader
 import java.util.Locale
 
+data class HlsSegment(
+    val url: String,
+    val rangeStart: Long? = null,
+    val rangeLength: Long? = null,
+) {
+    val httpRangeHeader: String?
+        get() = if (rangeStart != null && rangeLength != null && rangeLength > 0L) {
+            "bytes=$rangeStart-${rangeStart + rangeLength - 1L}"
+        } else null
+}
+
 data class HlsMediaPlaylist(
     val segmentUrls: List<String>,
     val isEncrypted: Boolean,
     val isLive: Boolean,
     val totalDurationSeconds: Double,
     val initSegmentUrl: String? = null,
+    val initSegmentRangeHeader: String? = null,
+    val segments: List<HlsSegment> = segmentUrls.map { HlsSegment(it) },
 )
 
 data class ParsedHlsMaster(
@@ -156,11 +169,16 @@ object ManifestParsers {
      */
     fun parseHlsMediaPlaylist(manifestText: String, playlistUrl: String): HlsMediaPlaylist {
         val lines = manifestText.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
-        val segments = mutableListOf<String>()
+        val segments = mutableListOf<HlsSegment>()
         var isEncrypted = false
         var hasEndList = false
         var duration = 0.0
         var initSegmentUrl: String? = null
+        var initSegmentRangeHeader: String? = null
+
+        var pendingRangeLength: Long? = null
+        var pendingRangeStart: Long? = null
+        var lastRangeEndByUrl = mutableMapOf<String, Long>()
 
         for (line in lines) {
             when {
@@ -171,6 +189,20 @@ object ManifestParsers {
                     Regex("URI=\"([^\"]+)\"").find(line)?.groupValues?.get(1)?.let { ref ->
                         initSegmentUrl = resolveUrl(playlistUrl, ref)
                     }
+                    Regex("BYTERANGE=\"(\\d+)(?:@(\\d+))?\"").find(line)?.let { m ->
+                        val len = m.groupValues[1].toLongOrNull()
+                        val offset = m.groupValues.getOrNull(2)?.toLongOrNull() ?: 0L
+                        if (len != null && len > 0L) {
+                            initSegmentRangeHeader = "bytes=$offset-${offset + len - 1L}"
+                        }
+                    }
+                }
+                line.startsWith("#EXT-X-BYTERANGE:") -> {
+                    val spec = line.removePrefix("#EXT-X-BYTERANGE:").trim()
+                    val len = spec.substringBefore('@').toLongOrNull()
+                    val offset = if (spec.contains('@')) spec.substringAfter('@').toLongOrNull() else null
+                    pendingRangeLength = len
+                    pendingRangeStart = offset
                 }
                 line == "#EXT-X-ENDLIST" -> {
                     hasEndList = true
@@ -180,17 +212,29 @@ object ManifestParsers {
                     if (value != null && value > 0) duration += value
                 }
                 !line.startsWith("#") -> {
-                    segments.add(resolveUrl(playlistUrl, line))
+                    val resolved = resolveUrl(playlistUrl, line)
+                    val len = pendingRangeLength
+                    val start = if (len != null) {
+                        val explicit = pendingRangeStart
+                        val computed = explicit ?: (lastRangeEndByUrl[resolved] ?: 0L)
+                        lastRangeEndByUrl[resolved] = computed + len
+                        computed
+                    } else null
+                    segments.add(HlsSegment(url = resolved, rangeStart = start, rangeLength = len))
+                    pendingRangeLength = null
+                    pendingRangeStart = null
                 }
             }
         }
 
         return HlsMediaPlaylist(
-            segmentUrls = segments,
+            segmentUrls = segments.map { it.url },
             isEncrypted = isEncrypted,
             isLive = !hasEndList && segments.isNotEmpty(),
             totalDurationSeconds = duration,
             initSegmentUrl = initSegmentUrl,
+            initSegmentRangeHeader = initSegmentRangeHeader,
+            segments = segments,
         )
     }
 

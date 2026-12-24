@@ -82,8 +82,15 @@ class KazisRepository(
     suspend fun refreshDownloadMediaUrl(id: Long, newUrl: String) =
         db.downloadDao().refreshMediaUrl(id, newUrl)
 
-    suspend fun markDownloadCompleted(id: Long, filePath: String, contentUri: String, finalBytes: Long) =
-        db.downloadDao().markCompleted(id, filePath, contentUri, finalBytes)
+    suspend fun markDownloadCompleted(
+        id: Long,
+        filePath: String,
+        contentUri: String,
+        finalBytes: Long,
+        fileName: String,
+        mimeType: String,
+        formatLabel: String,
+    ) = db.downloadDao().markCompleted(id, filePath, contentUri, finalBytes, fileName, mimeType, formatLabel)
 
     suspend fun getQueuedDownloads(): List<DownloadEntity> = db.downloadDao().getQueued()
 

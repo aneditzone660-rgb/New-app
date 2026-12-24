@@ -2,6 +2,7 @@ package com.example.ui
 
 import android.app.Application
 import android.content.Context
+import android.net.Uri
 import android.os.Environment
 import android.os.StatFs
 import android.webkit.WebStorage
@@ -231,7 +232,14 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
     // Private Store Lock State
     private val _isVaultUnlocked = MutableStateFlow(false)
     val isVaultUnlocked: StateFlow<Boolean> = _isVaultUnlocked.asStateFlow()
+    private val _isVaultImporting = MutableStateFlow(false)
+    val isVaultImporting: StateFlow<Boolean> = _isVaultImporting.asStateFlow()
     private var lastVaultActivityMs: Long = 0L
+    private var suppressAutoLockForPicker: Boolean = false
+
+    // Incremented whenever a download finishes so Gallery refreshes MediaStore automatically
+    private val _galleryRefreshKey = MutableStateFlow(0)
+    val galleryRefreshKey: StateFlow<Int> = _galleryRefreshKey.asStateFlow()
 
     // Storage info
     private val _storageStats = MutableStateFlow(StorageStats())
@@ -268,6 +276,15 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
     init {
         loadDiscovery(DiscoveryCategory.TRENDING, "", page = 1, append = false)
         refreshStorageStats()
+        viewModelScope.launch {
+            var lastSeenCompletedId = 0L
+            downloadManager.notificationSnapshot.collect { snap ->
+                if (snap.lastCompletedId > 0L && snap.lastCompletedId != lastSeenCompletedId) {
+                    lastSeenCompletedId = snap.lastCompletedId
+                    _galleryRefreshKey.update { it + 1 }
+                }
+            }
+        }
     }
 
     // Navigation
@@ -936,13 +953,28 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun suppressAutoLockForSystemPicker() {
+        suppressAutoLockForPicker = true
+        recordVaultActivity()
+    }
+
+    fun clearSystemPickerSuppression() {
+        suppressAutoLockForPicker = false
+        recordVaultActivity()
+    }
+
     fun lockVault() {
+        suppressAutoLockForPicker = false
         _isVaultUnlocked.value = false
         lastVaultActivityMs = 0L
         vaultCrypto.wipeTempViewCache()
     }
 
     fun onAppBackgrounded() {
+        if (suppressAutoLockForPicker) {
+            // Do not lock the vault while the user is choosing files inside Android's SAF picker
+            return
+        }
         if (_isVaultUnlocked.value) {
             lockVault()
         } else {
@@ -951,12 +983,44 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun checkInactivityTimeout() {
+        if (suppressAutoLockForPicker) {
+            suppressAutoLockForPicker = false
+            recordVaultActivity()
+            return
+        }
         if (!_isVaultUnlocked.value) return
         val timeoutSec = settings.value.autoLockTimeoutSec
         if (timeoutSec <= 0) return
         val elapsedSec = (System.currentTimeMillis() - lastVaultActivityMs) / 1000L
         if (elapsedSec >= timeoutSec) {
             lockVault()
+        }
+    }
+
+    fun importVaultFile(sourceUri: Uri) {
+        suppressAutoLockForPicker = false
+        recordVaultActivity()
+        viewModelScope.launch {
+            _isVaultImporting.value = true
+            val res = vaultCrypto.encryptAndImportFile(sourceUri)
+            _isVaultImporting.value = false
+            res.onSuccess { entity ->
+                repository.insertVaultItem(entity)
+                refreshStorageStats()
+                emitMessage("Encrypted & saved: ${entity.displayName}")
+            }.onFailure { err ->
+                emitMessage(err.message ?: "Could not encrypt & save file.")
+            }
+        }
+    }
+
+    fun exportVaultFile(item: VaultItemEntity, destUri: Uri) {
+        suppressAutoLockForPicker = false
+        recordVaultActivity()
+        viewModelScope.launch {
+            vaultCrypto.exportToDestinationUri(item, destUri)
+                .onSuccess { emitMessage("Exported unencrypted copy of ${item.displayName}") }
+                .onFailure { emitMessage(it.message ?: "Export failed") }
         }
     }
 

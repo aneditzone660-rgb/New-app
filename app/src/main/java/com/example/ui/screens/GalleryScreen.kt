@@ -1,14 +1,14 @@
 package com.example.ui.screens
 
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
-import android.widget.MediaController
-import android.widget.VideoView
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -21,7 +21,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -30,14 +29,13 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.pager.HorizontalPager
-import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CreateNewFolder
@@ -49,8 +47,12 @@ import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.material.icons.rounded.SkipPrevious
+import androidx.compose.material.icons.rounded.VideoFile
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -66,7 +68,6 @@ import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -79,16 +80,23 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
+import coil.compose.AsyncImagePainter
+import coil.request.ImageRequest
+import coil.request.videoFramePercent
+import com.example.data.db.DownloadEntity
+import com.example.data.db.DownloadStatus
 import com.example.data.db.GalleryAlbumEntity
 import com.example.data.db.GalleryAlbumItemEntity
 import com.example.gallery.GalleryMediaItem
@@ -110,6 +118,8 @@ fun GalleryScreen(
     albumItems: List<GalleryAlbumItemEntity>,
     favoriteUris: Set<String>,
     sortMode: GallerySortMode,
+    completedDownloads: List<DownloadEntity> = emptyList(),
+    refreshTrigger: Int = 0,
     onChangeSortMode: (GallerySortMode) -> Unit,
     onToggleFavorite: (String, Boolean) -> Unit,
     onCreateAlbum: (String) -> Unit,
@@ -123,11 +133,12 @@ fun GalleryScreen(
     val scope = rememberCoroutineScope()
 
     var hasPermission by remember { mutableStateOf(MediaStoreGalleryLoader.hasGalleryPermission(context)) }
-    var mediaItems by remember { mutableStateOf<List<GalleryMediaItem>>(emptyList()) }
+    var deviceMediaItems by remember { mutableStateOf<List<GalleryMediaItem>>(emptyList()) }
     var selectedTab by remember { mutableIntStateOf(0) }
     var searchQuery by remember { mutableStateOf("") }
     var showSearch by remember { mutableStateOf(false) }
     var showSortMenu by remember { mutableStateOf(false) }
+    var manualRefreshTick by remember { mutableIntStateOf(0) }
 
     var selectedAlbum by remember { mutableStateOf<GalleryAlbumEntity?>(null) }
     var multiSelectMode by remember { mutableStateOf(false) }
@@ -148,7 +159,7 @@ fun GalleryScreen(
         hasPermission = MediaStoreGalleryLoader.hasGalleryPermission(context)
         if (hasPermission) {
             scope.launch {
-                mediaItems = MediaStoreGalleryLoader.loadSharedMedia(context, sortMode)
+                deviceMediaItems = MediaStoreGalleryLoader.loadSharedMedia(context, sortMode)
             }
         }
     }
@@ -169,13 +180,49 @@ fun GalleryScreen(
                     dateAddedSec = System.currentTimeMillis() / 1000L,
                 )
             }
-            mediaItems = (picked + mediaItems).distinctBy { it.uri }
+            deviceMediaItems = (picked + deviceMediaItems).distinctBy { it.uri }
         }
     }
 
-    LaunchedEffect(hasPermission, sortMode) {
+    // Auto-refresh MediaStore whenever permission, sort mode, manual refresh, or a completed download updates
+    LaunchedEffect(hasPermission, sortMode, refreshTrigger, manualRefreshTick) {
         if (hasPermission) {
-            mediaItems = MediaStoreGalleryLoader.loadSharedMedia(context, sortMode)
+            deviceMediaItems = MediaStoreGalleryLoader.loadSharedMedia(context, sortMode)
+        }
+    }
+
+    // Combine MediaStore items with completed local KazisTube downloads (never Private Store vault items)
+    val mediaItems = remember(deviceMediaItems, completedDownloads, sortMode) {
+        val existingUris = deviceMediaItems.map { it.uri }.toSet()
+        val existingNames = deviceMediaItems.map { it.displayName.lowercase(Locale.ROOT) }.toSet()
+        val downloadItems = completedDownloads
+            .filter {
+                it.statusEnum == DownloadStatus.COMPLETED &&
+                    it.contentUri.isNotBlank() &&
+                    !it.filePath.contains("private_vault", ignoreCase = true) &&
+                    !it.fileName.endsWith(".kvlt", ignoreCase = true) &&
+                    (it.mimeType.startsWith("video/", true) ||
+                        it.mimeType.startsWith("image/", true) ||
+                        it.mimeType.startsWith("audio/", true)) &&
+                    it.contentUri !in existingUris &&
+                    it.fileName.lowercase(Locale.ROOT) !in existingNames
+            }
+            .map { dl ->
+                GalleryMediaItem(
+                    uri = dl.contentUri,
+                    displayName = dl.fileName.ifBlank { dl.title },
+                    mimeType = dl.mimeType,
+                    isVideo = dl.mimeType.startsWith("video/", true),
+                    sizeBytes = dl.totalBytes.coerceAtLeast(0L),
+                    dateAddedSec = (dl.completedAt ?: dl.updatedAt) / 1000L,
+                    bucketName = "KazisTube Downloads",
+                )
+            }
+        val merged = (downloadItems + deviceMediaItems).distinctBy { it.uri }
+        when (sortMode) {
+            GallerySortMode.NEWEST -> merged.sortedByDescending { it.dateAddedSec }
+            GallerySortMode.OLDEST -> merged.sortedBy { it.dateAddedSec }
+            GallerySortMode.NAME -> merged.sortedBy { it.displayName.lowercase(Locale.ROOT) }
         }
     }
 
@@ -185,7 +232,7 @@ fun GalleryScreen(
                 val allowed = albumItems.filter { it.albumId == selectedAlbum!!.id }.map { it.mediaUri }.toSet()
                 mediaItems.filter { it.uri in allowed }
             }
-            selectedTab == 1 -> mediaItems.filter { !it.isVideo }
+            selectedTab == 1 -> mediaItems.filter { !it.isVideo && !it.mimeType.startsWith("audio/", true) }
             selectedTab == 2 -> mediaItems.filter { it.isVideo }
             selectedTab == 4 -> mediaItems.filter { it.uri in favoriteUris }
             else -> mediaItems
@@ -194,7 +241,7 @@ fun GalleryScreen(
         if (q.isEmpty()) base else base.filter { it.displayName.lowercase(Locale.ROOT).contains(q) }
     }
 
-    // Full-screen swipe + pinch-zoom image viewer or video player
+    // Unified Full-Screen Gallery Viewer (uses KazisMediaPlayerScreen for videos/audio — NO title in header!)
     if (viewerStartIndex != null && viewerItems.isNotEmpty()) {
         BackHandler { viewerStartIndex = null }
         GalleryFullScreenViewer(
@@ -221,9 +268,14 @@ fun GalleryScreen(
                 message = "Remove ${uris.size} selected item(s) from shared storage?",
                 onConfirm = {
                     uris.forEach { MediaStoreGalleryLoader.deleteMediaUri(context, it) }
-                    mediaItems = mediaItems.filterNot { it.uri in uris }
+                    deviceMediaItems = deviceMediaItems.filterNot { it.uri in uris }
+                    viewerItems = viewerItems.filterNot { it.uri in uris }
                     deleteUrisConfirm = null
-                    viewerStartIndex = null
+                    if (viewerItems.isEmpty()) {
+                        viewerStartIndex = null
+                    } else {
+                        viewerStartIndex = (viewerStartIndex ?: 0).coerceIn(0, viewerItems.lastIndex)
+                    }
                     onShowMessage("Deleted ${uris.size} item(s)")
                 },
                 onDismiss = { deleteUrisConfirm = null },
@@ -256,7 +308,7 @@ fun GalleryScreen(
                 )
                 if (!multiSelectMode) {
                     Text(
-                        text = "Shared Photos & Videos (Vault isolated)",
+                        text = "${mediaItems.size} item(s) • Vault isolated",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -288,6 +340,9 @@ fun GalleryScreen(
                     Icon(Icons.Rounded.Close, contentDescription = "Exit selection")
                 }
             } else {
+                IconButton(onClick = { manualRefreshTick++ }) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = "Refresh gallery")
+                }
                 IconButton(onClick = { showSearch = !showSearch }) {
                     Icon(Icons.Rounded.Search, contentDescription = "Search media")
                 }
@@ -436,6 +491,7 @@ fun GalleryScreen(
             ) {
                 items(filteredItems, key = { it.uri }) { item ->
                     val isSelected = item.uri in selectedUris
+                    val isAudio = item.mimeType.startsWith("audio/", true)
                     Box(
                         modifier = Modifier
                             .aspectRatio(1f)
@@ -451,12 +507,28 @@ fun GalleryScreen(
                                 }
                             },
                     ) {
-                        AsyncImage(
-                            model = item.uri,
-                            contentDescription = item.displayName,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize(),
-                        )
+                        if (isAudio) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f))
+                                    .padding(8.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center,
+                            ) {
+                                Icon(Icons.Rounded.AudioFile, contentDescription = item.displayName, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(32.dp))
+                                Text(
+                                    text = item.displayName,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.Center,
+                                )
+                            }
+                        } else {
+                            GalleryThumbnailImage(item = item, modifier = Modifier.fillMaxSize())
+                        }
+
                         if (item.isVideo) {
                             Box(
                                 modifier = Modifier
@@ -497,7 +569,6 @@ fun GalleryScreen(
                                 Icon(Icons.Rounded.CheckCircle, contentDescription = "Selected", tint = Color.White, modifier = Modifier.size(30.dp))
                             }
                         } else if (!multiSelectMode) {
-                            // Subtle corner toggle button (48dp accessible hit area avoided on tiny tile; multi-select via overflow in viewer or long tap)
                             Box(
                                 modifier = Modifier
                                     .align(Alignment.TopStart)
@@ -588,7 +659,7 @@ fun GalleryScreen(
             message = "Delete ${uris.size} item(s) permanently from shared storage?",
             onConfirm = {
                 uris.forEach { MediaStoreGalleryLoader.deleteMediaUri(context, it) }
-                mediaItems = mediaItems.filterNot { it.uri in uris }
+                deviceMediaItems = deviceMediaItems.filterNot { it.uri in uris }
                 selectedUris = emptySet()
                 multiSelectMode = false
                 deleteUrisConfirm = null
@@ -596,6 +667,94 @@ fun GalleryScreen(
             },
             onDismiss = { deleteUrisConfirm = null },
         )
+    }
+}
+
+/**
+ * Reliable video/image thumbnail renderer:
+ * 1. Uses Coil with registered VideoFrameDecoder (videoFramePercent = 0.1)
+ * 2. If Coil fails, falls back to MediaStore loadThumbnail() / MediaMetadataRetriever off the main thread
+ * 3. Only displays an informative icon + filename fallback when extraction genuinely fails
+ */
+@Composable
+private fun GalleryThumbnailImage(
+    item: GalleryMediaItem,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    var coilFailed by remember(item.uri) { mutableStateOf(false) }
+    var fallbackBitmap by remember(item.uri) { mutableStateOf<Bitmap?>(null) }
+    var fallbackAttempted by remember(item.uri) { mutableStateOf(false) }
+
+    val imageRequest = remember(item.uri, item.isVideo) {
+        ImageRequest.Builder(context)
+            .data(Uri.parse(item.uri))
+            .crossfade(true)
+            .apply {
+                if (item.isVideo) {
+                    videoFramePercent(0.1)
+                }
+            }
+            .build()
+    }
+
+    LaunchedEffect(coilFailed, item.uri) {
+        if (coilFailed && !fallbackAttempted) {
+            fallbackAttempted = true
+            fallbackBitmap = MediaStoreGalleryLoader.loadThumbnailBitmap(
+                context = context,
+                uriString = item.uri,
+                isVideo = item.isVideo,
+                durationMs = item.durationMs,
+            )
+        }
+    }
+
+    Box(modifier = modifier, contentAlignment = Alignment.Center) {
+        if (!coilFailed) {
+            AsyncImage(
+                model = imageRequest,
+                contentDescription = item.displayName,
+                contentScale = ContentScale.Crop,
+                onState = { state ->
+                    if (state is AsyncImagePainter.State.Error) {
+                        coilFailed = true
+                    }
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else if (fallbackBitmap != null) {
+            Image(
+                bitmap = fallbackBitmap!!.asImageBitmap(),
+                contentDescription = item.displayName,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.surfaceContainer)
+                    .padding(8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Icon(
+                    imageVector = if (item.isVideo) Icons.Rounded.VideoFile else Icons.Rounded.PhotoLibrary,
+                    contentDescription = item.displayName,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(28.dp),
+                )
+                Text(
+                    text = item.displayName,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center,
+                )
+            }
+        }
     }
 }
 
@@ -610,47 +769,56 @@ private fun GalleryFullScreenViewer(
     onDelete: (GalleryMediaItem) -> Unit,
     onClose: () -> Unit,
 ) {
-    val pagerState = rememberPagerState(initialPage = initialIndex, pageCount = { items.size })
-    val current = items[pagerState.currentPage]
+    var currentIndex by remember(items.size) { mutableIntStateOf(initialIndex.coerceIn(0, items.lastIndex)) }
+    val safeIndex = currentIndex.coerceIn(0, items.lastIndex)
+    val current = items[safeIndex]
     val isFav = current.uri in favoriteUris
+    val isPlayableMedia = current.isVideo || current.mimeType.startsWith("audio/", true)
+
+    if (isPlayableMedia) {
+        // Unified Media3 Player with NO video title/filename in header + full queue navigation
+        KazisMediaPlayerScreen(
+            request = PlayerLaunchRequest(
+                title = current.displayName,
+                uri = current.uri,
+                mimeType = current.mimeType,
+                isLocalFile = true,
+                isAudioOnly = current.mimeType.startsWith("audio/", true),
+            ),
+            onClose = onClose,
+            isFavorite = isFav,
+            onToggleFavorite = { onToggleFavorite(current.uri, !isFav) },
+            onShowInfo = { onShowDetails(current) },
+            onShare = { onShare(current) },
+            onDelete = { onDelete(current) },
+            canSkipPrevious = safeIndex > 0,
+            canSkipNext = safeIndex < items.lastIndex,
+            onSkipPrevious = { if (safeIndex > 0) currentIndex = safeIndex - 1 },
+            onSkipNext = { if (safeIndex < items.lastIndex) currentIndex = safeIndex + 1 },
+        )
+        return
+    }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black),
     ) {
-        HorizontalPager(
-            state = pagerState,
-            modifier = Modifier.fillMaxSize(),
-        ) { page ->
-            val item = items[page]
-            if (item.isVideo) {
-                InlineVideoPlayer(uri = Uri.parse(item.uri), modifier = Modifier.fillMaxSize())
-            } else {
-                ZoomableImageView(uri = item.uri, contentDescription = item.displayName)
-            }
-        }
+        ZoomableImageView(uri = current.uri, contentDescription = current.displayName)
 
-        // Top overlay bar
+        // Clean Top Overlay Bar — NO filename or title displayed
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(Color(0x88000000))
-                .padding(horizontal = 4.dp, vertical = 8.dp)
+                .background(Brush.verticalGradient(listOf(Color(0xBB000000), Color.Transparent)))
+                .padding(horizontal = 4.dp, vertical = 10.dp)
                 .align(Alignment.TopCenter),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconButton(onClick = onClose) {
                 Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Close", tint = Color.White)
             }
-            Text(
-                text = current.displayName,
-                style = MaterialTheme.typography.titleSmall,
-                color = Color.White,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
+            Spacer(Modifier.weight(1f))
             IconButton(onClick = { onToggleFavorite(current.uri, !isFav) }) {
                 Icon(
                     if (isFav) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
@@ -668,17 +836,58 @@ private fun GalleryFullScreenViewer(
                 Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete", tint = Color.White)
             }
         }
+
+        // Prev / Next controls for browsing photos & switching to adjacent videos cleanly
+        if (items.size > 1) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = 24.dp, vertical = 20.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(
+                    onClick = { if (safeIndex > 0) currentIndex = safeIndex - 1 },
+                    enabled = safeIndex > 0,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(Color(0x88000000)),
+                ) {
+                    Icon(
+                        Icons.Rounded.SkipPrevious,
+                        contentDescription = "Previous",
+                        tint = if (safeIndex > 0) Color.White else Color.White.copy(alpha = 0.35f),
+                    )
+                }
+                IconButton(
+                    onClick = { if (safeIndex < items.lastIndex) currentIndex = safeIndex + 1 },
+                    enabled = safeIndex < items.lastIndex,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(Color(0x88000000)),
+                ) {
+                    Icon(
+                        Icons.Rounded.SkipNext,
+                        contentDescription = "Next",
+                        tint = if (safeIndex < items.lastIndex) Color.White else Color.White.copy(alpha = 0.35f),
+                    )
+                }
+            }
+        }
     }
 }
 
 @Composable
 fun ZoomableImageView(uri: Any, contentDescription: String) {
-    var scale by remember { mutableFloatStateOf(1f) }
-    var offset by remember { mutableStateOf(Offset.Zero) }
+    var scale by remember(uri) { mutableFloatStateOf(1f) }
+    var offset by remember(uri) { mutableStateOf(Offset.Zero) }
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .pointerInput(Unit) {
+            .pointerInput(uri) {
                 detectTransformGestures { _, pan, zoom, _ ->
                     val newScale = (scale * zoom).coerceIn(1f, 5f)
                     scale = newScale

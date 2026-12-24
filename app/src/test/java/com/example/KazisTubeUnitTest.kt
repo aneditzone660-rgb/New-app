@@ -253,4 +253,44 @@ class KazisTubeUnitTest {
         val tsSegment = ByteArray(188) { 0x00 }.apply { this[0] = 0x47 }
         assertTrue(MediaIntegrityValidator.isValidHlsSegmentHeader(tsSegment, tsSegment.size))
     }
+
+    @Test
+    fun hlsMediaPlaylist_parsesByteRangesAndInitMapRange() {
+        val playlist = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:6
+            #EXT-X-MAP:URI="stream.mp4",BYTERANGE="720@0"
+            #EXTINF:6.0,
+            #EXT-X-BYTERANGE:1000@720
+            stream.mp4
+            #EXTINF:6.0,
+            #EXT-X-BYTERANGE:1500
+            stream.mp4
+            #EXT-X-ENDLIST
+        """.trimIndent()
+        val parsed = ManifestParsers.parseHlsMediaPlaylist(
+            playlist,
+            "https://edge.cdn.example.com/v2/hls/720p/index.m3u8",
+        )
+        assertEquals("https://edge.cdn.example.com/v2/hls/720p/stream.mp4", parsed.initSegmentUrl)
+        assertEquals("bytes=0-719", parsed.initSegmentRangeHeader)
+        assertEquals(2, parsed.segments.size)
+        assertEquals("bytes=720-1719", parsed.segments[0].httpRangeHeader)
+        assertEquals("bytes=1720-3219", parsed.segments[1].httpRangeHeader)
+    }
+
+    @Test
+    fun hlsResolveUrl_usesRedirectedPlaylistFinalUrl() {
+        val redirectedPlaylist = "https://cdn-node-42.example.net/media/abc/1080p/playlist.m3u8?token=xyz"
+        assertEquals(
+            "https://cdn-node-42.example.net/media/abc/1080p/seg_0001.ts",
+            ManifestParsers.resolveUrl(redirectedPlaylist, "seg_0001.ts"),
+        )
+        assertEquals(
+            "https://cdn-node-42.example.net/media/shared/init.mp4",
+            ManifestParsers.resolveUrl(redirectedPlaylist, "../../shared/init.mp4"),
+        )
+    }
 }
+

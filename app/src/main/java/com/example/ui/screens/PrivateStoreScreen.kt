@@ -100,9 +100,13 @@ fun PrivateStoreScreen(
     vaultCrypto: VaultCryptoManager,
     items: List<VaultItemEntity>,
     isUnlocked: Boolean,
+    isImporting: Boolean,
     biometricEnabled: Boolean,
     onUnlockSuccess: () -> Unit,
     onLockVault: () -> Unit,
+    onBeforeSystemPicker: () -> Unit,
+    onImportUri: (Uri) -> Unit,
+    onExportUri: (VaultItemEntity, Uri) -> Unit,
     onImportCompleted: (VaultItemEntity) -> Unit,
     onRenameItem: (Long, String) -> Unit,
     onDeleteItem: (VaultItemEntity) -> Unit,
@@ -129,7 +133,6 @@ fun PrivateStoreScreen(
     var selectedTab by remember { mutableIntStateOf(0) }
     var searchQuery by remember { mutableStateOf("") }
     var showSearch by remember { mutableStateOf(false) }
-    var isImporting by remember { mutableStateOf(false) }
 
     var pendingOriginalDeleteUri by remember { mutableStateOf<Uri?>(null) }
     var previewItem by remember { mutableStateOf<VaultItemEntity?>(null) }
@@ -144,19 +147,7 @@ fun PrivateStoreScreen(
     ) { uri ->
         if (uri != null) {
             onUserActivity()
-            isImporting = true
-            scope.launch {
-                val res = vaultCrypto.encryptAndImportFile(uri)
-                isImporting = false
-                res.onSuccess { entity ->
-                    onImportCompleted(entity)
-                    onShowMessage("Encrypted & added to Private Store")
-                    // Always ask explicitly before touching the original file
-                    pendingOriginalDeleteUri = uri
-                }.onFailure { err ->
-                    onShowMessage(err.message ?: "Could not encrypt file.")
-                }
-            }
+            onImportUri(uri)
         }
     }
 
@@ -166,12 +157,13 @@ fun PrivateStoreScreen(
         val item = exportPendingItem
         exportPendingItem = null
         if (destUri != null && item != null) {
-            scope.launch {
-                vaultCrypto.exportToDestinationUri(item, destUri)
-                    .onSuccess { onShowMessage("Exported unencrypted copy of ${item.displayName}") }
-                    .onFailure { onShowMessage(it.message ?: "Export failed") }
-            }
+            onExportUri(item, destUri)
         }
+    }
+
+    fun launchImportPicker() {
+        onBeforeSystemPicker()
+        importPicker.launch(arrayOf("*/*"))
     }
 
     // In-vault preview viewer (decrypts strictly to cacheDir/vault_view_tmp/ and wipes on close)
@@ -228,14 +220,18 @@ fun PrivateStoreScreen(
                 }) {
                     Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Close preview", tint = Color.White)
                 }
-                Text(
-                    text = currentItem.displayName,
-                    style = MaterialTheme.typography.titleSmall,
-                    color = Color.White,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
+                if (currentItem.categoryEnum == VaultCategory.VIDEO || currentItem.categoryEnum == VaultCategory.AUDIO) {
+                    Spacer(Modifier.weight(1f))
+                } else {
+                    Text(
+                        text = currentItem.displayName,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
                 KazisBadgePill(text = "AES-GCM", containerColor = EmeraldContainer, contentColor = EmeraldSuccess)
                 Spacer(Modifier.width(8.dp))
             }
@@ -277,7 +273,7 @@ fun PrivateStoreScreen(
                 Icon(Icons.Rounded.Search, contentDescription = "Search vault")
             }
             IconButton(
-                onClick = { importPicker.launch(arrayOf("*/*")) },
+                onClick = { launchImportPicker() },
                 modifier = Modifier.testTag("vault_add_files_button"),
             ) {
                 Icon(Icons.Rounded.Add, contentDescription = "Add encrypted files", tint = MaterialTheme.colorScheme.primary)
@@ -332,7 +328,7 @@ fun PrivateStoreScreen(
                 title = "Private Store is empty",
                 body = "Tap + to import photos, videos, audio, or documents. Files are AES-256-GCM encrypted in app-private storage and never indexed by MediaStore.",
                 actionLabel = "Add Files",
-                onAction = { importPicker.launch(arrayOf("*/*")) },
+                onAction = { launchImportPicker() },
             )
         } else {
             LazyColumn(
@@ -456,6 +452,7 @@ fun PrivateStoreScreen(
                 TextButton(onClick = {
                     exportPendingItem = item
                     exportWarningTarget = null
+                    onBeforeSystemPicker()
                     exportPicker.launch(item.displayName)
                 }) {
                     Text("Choose Destination")
