@@ -89,6 +89,7 @@ internal fun AdultIntroScreen(
     isolationStatus: AdultBrowserIsolationStatus,
     onContinue: () -> Unit,
     onClose: () -> Unit,
+    onEnterTestMode: (() -> Unit)? = null,
 ) {
     Scaffold(
         topBar = {
@@ -184,6 +185,21 @@ internal fun AdultIntroScreen(
                     shape = RoundedCornerShape(14.dp),
                 ) {
                     Text("Continue to Registration", fontWeight = FontWeight.SemiBold)
+                }
+
+                if (onEnterTestMode != null) {
+                    OutlinedButton(
+                        onClick = onEnterTestMode,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(50.dp)
+                            .testTag("adult_test_mode_enter_button"),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, AdultAmber.copy(alpha = 0.7f)),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = AdultAmber),
+                    ) {
+                        Text("TEST MODE — Skip Registration (Debug Only)", fontWeight = FontWeight.SemiBold)
+                    }
                 }
 
                 TextButton(

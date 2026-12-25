@@ -286,4 +286,59 @@ class AdultModeModuleTest {
             assertEquals("ephemeral_fallback", status.profileName)
         }
     }
+
+    @Test
+    fun debugTestMode_bypassesRegistration_neverFakesAgeVerification_andKeepsIsolationAndSafety() {
+        val mgr = AdultModeSecurityManager(
+            context = context,
+            ageProvider = FailClosedAgeAssuranceProvider,
+            clock = { fakeNowMs },
+            allowTestMode = true,
+        )
+        assertTrue(mgr.isTestModeCompiledIn)
+        assertTrue(mgr.isTestModeAvailable)
+
+        // Enter TEST MODE without name, DOB, PIN, email, or OTP
+        val token = mgr.enterTestModeSession().getOrThrow()
+        assertTrue(token.isNotBlank())
+        assertTrue(mgr.isTestModeSessionActive())
+        assertTrue(mgr.isSessionValid())
+
+        // Must NEVER pretend age is verified or persist fake account/attestation data
+        assertFalse(mgr.isEnabled())
+        assertFalse(mgr.isConfigured())
+        assertFalse(mgr.hasAnyAccountData())
+        assertTrue(mgr.evaluateEligibility() is AdultEligibilityResult.VerificationRequired)
+        assertEquals(false, mgr.getAuthenticatedProfileSummary()?.confirmAdult18Plus)
+
+        // Isolated storage works inside TEST MODE and safety filters stay enforced
+        val store = AdultIsolatedStore(mgr)
+        assertTrue(store.addDirectorySite("Blocked HTTP", "http://example.org").isFailure)
+        assertTrue(store.addDirectorySite("Blocked Local", "https://localhost/panel").isFailure)
+        assertTrue(store.addDirectorySite("Blocked Safety", "https://malware.example.org").isFailure)
+        val site = store.addDirectorySite("Safe Docs", "https://example.org", "Education").getOrThrow()
+        assertEquals("https://example.org", site.url)
+        assertTrue(store.toggleBookmark("Safe Docs", "https://example.org").getOrThrow())
+        assertEquals(1, store.getBookmarks().size)
+
+        // Session timeout and manual lock clear the ephemeral test session
+        fakeNowMs += (AdultModeSecurityManager.DEFAULT_TIMEOUT_SEC + 5) * 1000L
+        assertFalse(mgr.isSessionValid())
+        assertFalse(mgr.isTestModeSessionActive())
+    }
+
+    @Test
+    fun releaseSimulation_blocksTestModeAndRemainsFailClosed() {
+        val releaseMgr = AdultModeSecurityManager(
+            context = context,
+            ageProvider = FailClosedAgeAssuranceProvider,
+            clock = { fakeNowMs },
+            allowTestMode = false,
+        )
+        assertFalse(releaseMgr.isTestModeAvailable)
+        assertTrue(releaseMgr.enterTestModeSession().isFailure)
+        assertFalse(releaseMgr.isTestModeSessionActive())
+        assertFalse(releaseMgr.isSessionValid())
+        assertTrue(releaseMgr.evaluateEligibility() is AdultEligibilityResult.VerificationRequired)
+    }
 }

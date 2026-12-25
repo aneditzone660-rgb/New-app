@@ -15,10 +15,18 @@ data class HlsSegment(
     val url: String,
     val rangeStart: Long? = null,
     val rangeLength: Long? = null,
+    val initSegmentUrl: String? = null,
+    val initSegmentRangeStart: Long? = null,
+    val initSegmentRangeLength: Long? = null,
 ) {
     val httpRangeHeader: String?
         get() = if (rangeStart != null && rangeLength != null && rangeLength > 0L) {
             "bytes=$rangeStart-${rangeStart + rangeLength - 1L}"
+        } else null
+
+    val initSegmentRangeHeader: String?
+        get() = if (initSegmentRangeStart != null && initSegmentRangeLength != null && initSegmentRangeLength > 0L) {
+            "bytes=$initSegmentRangeStart-${initSegmentRangeStart + initSegmentRangeLength - 1L}"
         } else null
 }
 
@@ -29,6 +37,8 @@ data class HlsMediaPlaylist(
     val totalDurationSeconds: Double,
     val initSegmentUrl: String? = null,
     val initSegmentRangeHeader: String? = null,
+    val initSegmentRangeStart: Long? = null,
+    val initSegmentRangeLength: Long? = null,
     val segments: List<HlsSegment> = segmentUrls.map { HlsSegment(it) },
 )
 
@@ -62,15 +72,22 @@ object ManifestParsers {
         RegexOption.IGNORE_CASE,
     )
 
+    internal fun stripBom(text: String): String =
+        if (text.startsWith('\uFEFF')) text.substring(1) else text
+
     /**
      * Resolves a relative playlist or media reference against its base URL safely.
      */
     fun resolveUrl(baseUrl: String, reference: String): String {
         val trimmed = reference.trim()
+        if (trimmed.isEmpty()) return ""
         if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) {
             return trimmed
         }
-        val base = baseUrl.toHttpUrlOrNull() ?: return trimmed
+        val base = baseUrl.trim().toHttpUrlOrNull() ?: return trimmed
+        if (trimmed.startsWith("//")) {
+            return "${base.scheme}:$trimmed".toHttpUrlOrNull()?.toString() ?: "${base.scheme}:$trimmed"
+        }
         return base.resolve(trimmed)?.toString() ?: trimmed
     }
 
@@ -119,7 +136,8 @@ object ManifestParsers {
         playlistUrl: String,
         durationSeconds: Double? = null,
     ): ParsedHlsMaster {
-        val lines = manifestText.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+        val cleanManifest = stripBom(manifestText)
+        val lines = cleanManifest.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
         if (lines.none { it.startsWith("#EXTM3U") }) {
             return ParsedHlsMaster(emptyList(), isEncrypted = false, isMaster = false)
         }
@@ -279,13 +297,20 @@ object ManifestParsers {
      * Parses a media-level HLS playlist to extract ordered .ts/.m4s segment URLs and byte ranges.
      */
     fun parseHlsMediaPlaylist(manifestText: String, playlistUrl: String): HlsMediaPlaylist {
-        val lines = manifestText.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+        val cleanManifest = stripBom(manifestText)
+        val lines = cleanManifest.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
         val segments = mutableListOf<HlsSegment>()
         var isEncrypted = false
         var hasEndList = false
         var duration = 0.0
-        var initSegmentUrl: String? = null
-        var initSegmentRangeHeader: String? = null
+        var firstInitSegmentUrl: String? = null
+        var firstInitSegmentRangeStart: Long? = null
+        var firstInitSegmentRangeLength: Long? = null
+        var firstInitSegmentRangeHeader: String? = null
+
+        var currentInitUrl: String? = null
+        var currentInitRangeStart: Long? = null
+        var currentInitRangeLength: Long? = null
 
         var pendingRangeLength: Long? = null
         var pendingRangeStart: Long? = null
@@ -297,41 +322,70 @@ object ManifestParsers {
                     isEncrypted = true
                 }
                 line.startsWith("#EXT-X-MAP:") -> {
-                    Regex("URI=\"([^\"]+)\"").find(line)?.groupValues?.get(1)?.let { ref ->
-                        initSegmentUrl = resolveUrl(playlistUrl, ref)
+                    val uriRef = Regex("URI\\s*=\\s*[\"']([^\"']+)[\"']").find(line)?.groupValues?.get(1)
+                    if (!uriRef.isNullOrBlank()) {
+                        currentInitUrl = resolveUrl(playlistUrl, uriRef)
+                        currentInitRangeStart = null
+                        currentInitRangeLength = null
                     }
-                    Regex("BYTERANGE=\"(\\d+)(?:@(\\d+))?\"").find(line)?.let { m ->
+                    Regex("BYTERANGE\\s*=\\s*[\"']?(\\d+)(?:@(\\d+))?[\"']?").find(line)?.let { m ->
                         val len = m.groupValues[1].toLongOrNull()
                         val offset = m.groupValues.getOrNull(2)?.toLongOrNull() ?: 0L
-                        if (len != null && len > 0L) {
-                            initSegmentRangeHeader = "bytes=$offset-${offset + len - 1L}"
+                        if (len != null && len > 0L && offset >= 0L) {
+                            currentInitRangeStart = offset
+                            currentInitRangeLength = len
+                        }
+                    }
+                    if (firstInitSegmentUrl == null && currentInitUrl != null) {
+                        firstInitSegmentUrl = currentInitUrl
+                        firstInitSegmentRangeStart = currentInitRangeStart
+                        firstInitSegmentRangeLength = currentInitRangeLength
+                        if (currentInitRangeStart != null && currentInitRangeLength != null) {
+                            firstInitSegmentRangeHeader =
+                                "bytes=$currentInitRangeStart-${currentInitRangeStart + currentInitRangeLength - 1L}"
                         }
                     }
                 }
                 line.startsWith("#EXT-X-BYTERANGE:") -> {
                     val spec = line.removePrefix("#EXT-X-BYTERANGE:").trim()
-                    val len = spec.substringBefore('@').toLongOrNull()
-                    val offset = if (spec.contains('@')) spec.substringAfter('@').toLongOrNull() else null
-                    pendingRangeLength = len
-                    pendingRangeStart = offset
+                    val len = spec.substringBefore('@').trim().toLongOrNull()
+                    val offset = if (spec.contains('@')) spec.substringAfter('@').trim().toLongOrNull() else null
+                    if (len != null && len > 0L && (offset == null || offset >= 0L)) {
+                        pendingRangeLength = len
+                        pendingRangeStart = offset
+                    } else {
+                        pendingRangeLength = null
+                        pendingRangeStart = null
+                    }
                 }
                 line == "#EXT-X-ENDLIST" -> {
                     hasEndList = true
                 }
                 line.startsWith("#EXTINF:") -> {
-                    val value = line.removePrefix("#EXTINF:").substringBefore(',').toDoubleOrNull()
+                    val value = line.removePrefix("#EXTINF:").substringBefore(',').trim().toDoubleOrNull()
                     if (value != null && value > 0) duration += value
                 }
                 !line.startsWith("#") -> {
                     val resolved = resolveUrl(playlistUrl, line)
-                    val len = pendingRangeLength
-                    val start = if (len != null) {
-                        val explicit = pendingRangeStart
-                        val computed = explicit ?: (lastRangeEndByUrl[resolved] ?: 0L)
-                        lastRangeEndByUrl[resolved] = computed + len
-                        computed
-                    } else null
-                    segments.add(HlsSegment(url = resolved, rangeStart = start, rangeLength = len))
+                    if (resolved.isNotBlank()) {
+                        val len = pendingRangeLength
+                        val start = if (len != null && len > 0L) {
+                            val explicit = pendingRangeStart
+                            val computed = explicit ?: (lastRangeEndByUrl[resolved] ?: 0L)
+                            lastRangeEndByUrl[resolved] = computed + len
+                            computed
+                        } else null
+                        segments.add(
+                            HlsSegment(
+                                url = resolved,
+                                rangeStart = start,
+                                rangeLength = len,
+                                initSegmentUrl = currentInitUrl,
+                                initSegmentRangeStart = currentInitRangeStart,
+                                initSegmentRangeLength = currentInitRangeLength,
+                            )
+                        )
+                    }
                     pendingRangeLength = null
                     pendingRangeStart = null
                 }
@@ -343,8 +397,10 @@ object ManifestParsers {
             isEncrypted = isEncrypted,
             isLive = !hasEndList && segments.isNotEmpty(),
             totalDurationSeconds = duration,
-            initSegmentUrl = initSegmentUrl,
-            initSegmentRangeHeader = initSegmentRangeHeader,
+            initSegmentUrl = firstInitSegmentUrl,
+            initSegmentRangeHeader = firstInitSegmentRangeHeader,
+            initSegmentRangeStart = firstInitSegmentRangeStart,
+            initSegmentRangeLength = firstInitSegmentRangeLength,
             segments = segments,
         )
     }
@@ -358,9 +414,10 @@ object ManifestParsers {
         val rawReps = mutableListOf<MediaFormatOption>()
         var drmDetected = false
 
+        val cleanXml = stripBom(xmlText).trimStart()
         runCatching {
             val factory = XmlPullParserFactory.newInstance().apply { isNamespaceAware = true }
-            val parser = factory.newPullParser().apply { setInput(StringReader(xmlText)) }
+            val parser = factory.newPullParser().apply { setInput(StringReader(cleanXml)) }
 
             var mpdBaseUrl = manifestUrl
             var periodBaseUrl = manifestUrl

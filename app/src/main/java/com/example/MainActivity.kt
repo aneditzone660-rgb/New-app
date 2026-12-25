@@ -449,6 +449,7 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
                                     ThemeMode.LIGHT -> false
                                     ThemeMode.SYSTEM -> androidx.compose.foundation.isSystemInDarkTheme()
                                 },
+                                autoEnterTestMode = viewModel.adultSecurity.isTestModeAvailable,
                                 onAuthenticated = viewModel::unlockAdultMode,
                                 onLockAndClose = { viewModel.closeOverlay() },
                                 onShowMessage = viewModel::emitMessage,

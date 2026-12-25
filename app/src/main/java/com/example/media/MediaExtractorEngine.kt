@@ -31,7 +31,12 @@ data class FetchedText(
     val finalUrl: String,
     val body: String,
     val statusCode: Int = 200,
-)
+    val contentType: String = "",
+    val errorMessage: String? = null,
+) {
+    val isSuccessful: Boolean
+        get() = statusCode in 200..299 && errorMessage == null
+}
 
 /**
  * Safely bridges authorized WebView session cookies into OkHttp so direct media
@@ -93,22 +98,30 @@ class MediaExtractorEngine(
         return "$scheme://$host"
     }
 
-    fun applyPermittedHeaders(builder: Request.Builder, mediaUrl: String, sourcePageUrl: String?) {
+    fun applyPermittedHeaders(
+        builder: Request.Builder,
+        mediaUrl: String,
+        sourcePageUrl: String?,
+        includeOrigin: Boolean = false,
+    ) {
         builder.header("User-Agent", USER_AGENT)
         builder.header("Accept", "*/*")
         builder.header("Accept-Language", "en-US,en;q=0.9")
         if (!sourcePageUrl.isNullOrBlank() && UrlAndFormatUtils.isSafeWebUrl(sourcePageUrl)) {
             builder.header("Referer", sourcePageUrl)
-            buildOriginHeader(sourcePageUrl)?.let { origin ->
-                if (!mediaUrl.equals(sourcePageUrl, ignoreCase = true)) {
+            if (includeOrigin && !mediaUrl.equals(sourcePageUrl, ignoreCase = true)) {
+                buildOriginHeader(sourcePageUrl)?.let { origin ->
                     builder.header("Origin", origin)
                 }
             }
         }
-        // Attach authorized cookies for same-domain media only
-        runCatching {
-            val cookie = CookieManager.getInstance().getCookie(mediaUrl)
-            if (!cookie.isNullOrBlank()) builder.header("Cookie", cookie)
+        // Only attach Cookie header manually when OkHttp has no CookieJar configured,
+        // avoiding duplicate Cookie headers alongside WebViewCookieJar.
+        if (okHttpClient.cookieJar === CookieJar.NO_COOKIES) {
+            runCatching {
+                val cookie = CookieManager.getInstance().getCookie(mediaUrl)
+                if (!cookie.isNullOrBlank()) builder.header("Cookie", cookie)
+            }
         }
     }
 
@@ -210,7 +223,7 @@ class MediaExtractorEngine(
         // 1. HLS Playlist (.m3u8)
         if (UrlAndFormatUtils.isHlsUrl(mediaUrl)) {
             val fetched = fetchTextWithFinalUrl(mediaUrl, sourcePageUrl, maxBytes = 512_000)
-            if (fetched != null && fetched.body.contains("#EXTM3U")) {
+            if (fetched != null && fetched.isSuccessful && ManifestParsers.stripBom(fetched.body).contains("#EXTM3U")) {
                 val parsed = ManifestParsers.parseHlsPlaylist(fetched.body, fetched.finalUrl, durationHint)
                 if (parsed.formats.isNotEmpty()) {
                     return@withContext DetectedMedia(
@@ -259,7 +272,7 @@ class MediaExtractorEngine(
         // 2. MPEG-DASH Manifest (.mpd)
         if (UrlAndFormatUtils.isDashUrl(mediaUrl)) {
             val fetched = fetchTextWithFinalUrl(mediaUrl, sourcePageUrl, maxBytes = 512_000)
-            if (fetched != null && fetched.body.contains("<MPD", ignoreCase = true)) {
+            if (fetched != null && fetched.isSuccessful && ManifestParsers.stripBom(fetched.body).contains("<MPD", ignoreCase = true)) {
                 val parsed = ManifestParsers.parseDashManifest(fetched.body, fetched.finalUrl)
                 return@withContext DetectedMedia(
                     id = normalizedId,
@@ -447,10 +460,22 @@ class MediaExtractorEngine(
         sourcePageUrl: String,
         preferredResolution: String,
         backendUrl: String,
+        excludeUrl: String = "",
+        expectHls: Boolean = false,
+        expectAudioOnly: Boolean = false,
     ): String? {
         if (!UrlAndFormatUtils.isSafeWebUrl(sourcePageUrl)) return null
         val result = analyzeUrl(targetUrl = sourcePageUrl, backendUrl = backendUrl)
-        val candidates = result.candidates.flatMap { it.formats }.filter { !it.isDrmProtected && !it.requiresMuxing }
+        val candidates = result.candidates
+            .flatMap { it.formats }
+            .filter {
+                !it.isDrmProtected &&
+                    !it.requiresMuxing &&
+                    UrlAndFormatUtils.isSafeWebUrl(it.url) &&
+                    (excludeUrl.isBlank() || !it.url.equals(excludeUrl, ignoreCase = true)) &&
+                    (!expectHls || it.isHls) &&
+                    it.isAudioOnly == expectAudioOnly
+            }
         if (candidates.isEmpty()) return null
         val matched = candidates.firstOrNull {
             it.resolutionLabel.equals(preferredResolution, ignoreCase = true)
@@ -459,29 +484,54 @@ class MediaExtractorEngine(
     }
 
     suspend fun fetchText(url: String, referer: String? = null, maxBytes: Int = 512_000): String? =
-        fetchTextWithFinalUrl(url, referer, maxBytes)?.body
+        fetchTextWithFinalUrl(url, referer, maxBytes)?.takeIf { it.isSuccessful }?.body
 
     suspend fun fetchTextWithFinalUrl(url: String, referer: String? = null, maxBytes: Int = 512_000): FetchedText? =
         withContext(Dispatchers.IO) {
-            runCatching {
+            try {
                 val req = Request.Builder()
                     .url(url)
                     .get()
                     .apply { applyPermittedHeaders(this, url, referer) }
                     .build()
                 okHttpClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@withContext null
-                    val source = resp.body?.source() ?: return@withContext null
+                    val finalUrl = resp.request.url.toString()
+                    val contentType = resp.header("Content-Type").orEmpty().substringBefore(';').trim()
+                    if (!resp.isSuccessful) {
+                        val retryAfter = resp.header("Retry-After")?.toLongOrNull()
+                        return@withContext FetchedText(
+                            finalUrl = finalUrl,
+                            body = "",
+                            statusCode = resp.code,
+                            contentType = contentType,
+                            errorMessage = NetworkConnectivityHelper.describeHttpDownloadError(resp.code, retryAfter),
+                        )
+                    }
+                    val source = resp.body?.source() ?: return@withContext FetchedText(
+                        finalUrl = finalUrl,
+                        body = "",
+                        statusCode = resp.code,
+                        contentType = contentType,
+                        errorMessage = "Empty response body.",
+                    )
                     source.request(maxBytes.toLong())
                     val buffer = source.buffer
                     val readLen = minOf(buffer.size, maxBytes.toLong())
                     FetchedText(
-                        finalUrl = resp.request.url.toString(),
+                        finalUrl = finalUrl,
                         body = buffer.snapshot(readLen.toInt()).utf8(),
                         statusCode = resp.code,
+                        contentType = contentType,
                     )
                 }
-            }.getOrNull()
+            } catch (e: Exception) {
+                FetchedText(
+                    finalUrl = url,
+                    body = "",
+                    statusCode = 0,
+                    errorMessage = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "Network error while fetching manifest.",
+                )
+            }
         }
 
     private fun extensionFromMime(mime: String): String = when (mime.lowercase(Locale.ROOT)) {

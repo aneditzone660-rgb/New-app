@@ -13,7 +13,11 @@ android {
   }
 
   buildTypes {
+    debug {
+      buildConfigField("boolean", "ADULT_TEST_MODE_ALLOWED", "true")
+    }
     release {
+      buildConfigField("boolean", "ADULT_TEST_MODE_ALLOWED", "false")
       isMinifyEnabled = false
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "consumer-rules.pro")
     }
@@ -26,6 +30,7 @@ android {
 
   buildFeatures {
     compose = true
+    buildConfig = true
   }
 
   testOptions {

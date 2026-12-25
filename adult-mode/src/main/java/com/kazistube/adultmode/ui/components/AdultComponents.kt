@@ -352,3 +352,59 @@ internal fun AdultSectionHeader(
         }
     }
 }
+
+@Composable
+internal fun AdultTestModeBanner(
+    onExitTestMode: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("adult_test_mode_banner"),
+        color = Color(0xFF422006),
+        contentColor = Color(0xFFFDE68A),
+        border = BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.5f)),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = Color(0xFFF59E0B),
+                contentColor = Color(0xFF1C1917),
+            ) {
+                Text(
+                    text = "TEST MODE",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.ExtraBold,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+            }
+            Text(
+                text = "Debug build only • Registration bypassed • Age NOT verified",
+                style = MaterialTheme.typography.labelSmall,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (onExitTestMode != null) {
+                TextButton(
+                    onClick = onExitTestMode,
+                    modifier = Modifier.testTag("adult_test_mode_exit_button"),
+                ) {
+                    Text(
+                        text = "Exit",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFFFCD34D),
+                    )
+                }
+            }
+        }
+    }
+}

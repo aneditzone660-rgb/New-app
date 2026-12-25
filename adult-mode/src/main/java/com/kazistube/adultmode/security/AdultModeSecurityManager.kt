@@ -8,6 +8,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import com.kazistube.adultmode.BuildConfig
 import com.kazistube.adultmode.data.AdultAuthResult
 import com.kazistube.adultmode.data.AdultEligibilityResult
 import com.kazistube.adultmode.data.AdultProfileSummary
@@ -120,8 +121,17 @@ object DeviceSupervisionChecker {
 class AdultModeSecurityManager(
     private val context: Context,
     private val ageProvider: AgeAssuranceProvider = FailClosedAgeAssuranceProvider,
+    private val allowTestMode: Boolean = BuildConfig.ADULT_TEST_MODE_ALLOWED,
     private val clock: () -> Long = { System.currentTimeMillis() },
 ) {
+    /** True ONLY in debug/development builds compiled with ADULT_TEST_MODE_ALLOWED = true. */
+    val isTestModeCompiledIn: Boolean
+        get() = BuildConfig.ADULT_TEST_MODE_ALLOWED
+
+    /** Effective runtime gate — always false in release builds even if caller passes true. */
+    val isTestModeAvailable: Boolean
+        get() = BuildConfig.ADULT_TEST_MODE_ALLOWED && allowTestMode
+
     val isolatedRootDir: File by lazy {
         File(context.filesDir, "adult_isolated").apply {
             if (!exists()) mkdirs()
@@ -140,6 +150,8 @@ class AdultModeSecurityManager(
     private var sessionExpiresAtMs: Long = 0L
     @Volatile
     private var lastActivityMs: Long = 0L
+    @Volatile
+    private var testModeSessionActive: Boolean = false
 
     @Volatile
     var keyInvalidatedError: String? = null
@@ -196,6 +208,12 @@ class AdultModeSecurityManager(
 
     fun getAuthenticatedProfileSummary(): AdultProfileSummary? {
         if (!isSessionValid()) return null
+        if (isTestModeSessionActive()) {
+            return AdultProfileSummary(
+                fullName = "TEST MODE (Debug Only)",
+                confirmAdult18Plus = false,
+            )
+        }
         val state = readState() ?: return null
         return AdultProfileSummary(
             fullName = state.fullName,
@@ -258,6 +276,30 @@ class AdultModeSecurityManager(
         return km.isDeviceLocked
     }
 
+    fun isTestModeSessionActive(): Boolean =
+        isTestModeAvailable && testModeSessionActive && activeSessionToken != null
+
+    /**
+     * Enters an ephemeral in-memory TEST MODE session ONLY in debug/development builds.
+     * - Strictly rejected when [BuildConfig.ADULT_TEST_MODE_ALLOWED] is false (release builds).
+     * - Never sets ageVerified=true, never fabricates an age-assurance attestation,
+     *   and never writes a fake account or PIN into encrypted storage.
+     * - Still respects device supervision checks, screen-lock auto-locking, session timeouts,
+     *   isolated storage, and prohibited-host/HTTPS safety filters.
+     */
+    fun enterTestModeSession(): Result<String> {
+        if (!isTestModeAvailable) {
+            return Result.failure(SecurityException("TEST MODE is disabled in release builds."))
+        }
+        val supervision = DeviceSupervisionChecker.check(context)
+        if (supervision != null) {
+            return Result.failure(SecurityException(supervision))
+        }
+        val token = startFreshSession(DEFAULT_TIMEOUT_SEC)
+        testModeSessionActive = true
+        return Result.success(token)
+    }
+
     fun isSessionValid(): Boolean {
         val token = activeSessionToken ?: return false
         if (token.isBlank()) return false
@@ -265,6 +307,17 @@ class AdultModeSecurityManager(
         if (isDeviceScreenLocked()) {
             lockSession("SCREEN_LOCKED")
             return false
+        }
+        if (testModeSessionActive) {
+            if (!isTestModeAvailable) {
+                lockSession("TEST_MODE_DISALLOWED")
+                return false
+            }
+            if (now > sessionExpiresAtMs) {
+                lockSession("SESSION_TIMEOUT")
+                return false
+            }
+            return true
         }
         val state = readState() ?: run {
             lockSession("STATE_UNAVAILABLE")
@@ -283,18 +336,20 @@ class AdultModeSecurityManager(
 
     fun touchSessionActivity() {
         if (!isSessionValid()) return
-        val timeoutSec = getSessionTimeoutSec()
+        val timeoutSec = if (testModeSessionActive) DEFAULT_TIMEOUT_SEC else getSessionTimeoutSec()
         val now = clock()
         lastActivityMs = now
         sessionExpiresAtMs = if (timeoutSec > 0) now + (timeoutSec * 1000L) else now + 10_000L
     }
 
     fun lockSession(reason: String = "MANUAL_LOCK") {
+        val wasTestMode = testModeSessionActive
         val hadSession = activeSessionToken != null
         activeSessionToken = null
         sessionExpiresAtMs = 0L
         lastActivityMs = 0L
-        if (hadSession) {
+        testModeSessionActive = false
+        if (hadSession && !wasTestMode) {
             appendEvent(reason)
         }
     }

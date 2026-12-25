@@ -68,8 +68,12 @@ object MediaStreamMerger {
             val buffer = ByteBuffer.allocate(bufferSize)
             val info = MediaCodec.BufferInfo()
 
-            copySamples(videoExtractor, muxer, outVideoTrack, buffer, info, onCancelled)
-            copySamples(audioExtractor, muxer, outAudioTrack, buffer, info, onCancelled)
+            val firstVideoPts = videoExtractor.sampleTime.coerceAtLeast(0L)
+            val firstAudioPts = audioExtractor.sampleTime.coerceAtLeast(0L)
+            val basePtsUs = minOf(firstVideoPts, firstAudioPts)
+
+            copySamples(videoExtractor, muxer, outVideoTrack, buffer, info, basePtsUs, onCancelled)
+            copySamples(audioExtractor, muxer, outAudioTrack, buffer, info, basePtsUs, onCancelled)
 
             muxer.stop()
             muxer.release()
@@ -95,6 +99,7 @@ object MediaStreamMerger {
         outputTrackIndex: Int,
         buffer: ByteBuffer,
         bufferInfo: MediaCodec.BufferInfo,
+        basePtsUs: Long,
         onCancelled: () -> Boolean,
     ) {
         while (true) {
@@ -107,7 +112,7 @@ object MediaStreamMerger {
                 bufferInfo.size = 0
                 break
             }
-            bufferInfo.presentationTimeUs = extractor.sampleTime
+            bufferInfo.presentationTimeUs = (extractor.sampleTime - basePtsUs).coerceAtLeast(0L)
             bufferInfo.flags = extractor.sampleFlags
             muxer.writeSampleData(outputTrackIndex, buffer, bufferInfo)
             extractor.advance()

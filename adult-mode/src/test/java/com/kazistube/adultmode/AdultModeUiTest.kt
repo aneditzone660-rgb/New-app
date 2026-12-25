@@ -167,4 +167,67 @@ class AdultModeUiTest {
         composeRule.onNodeWithText("Incorrect PIN. 2 attempt(s) remaining before lockout.")
             .assertIsDisplayed()
     }
+
+    @Test
+    fun debugTestMode_autoEntersWithVisibleBannerAndNeverFakesAgeVerification() {
+        var authenticated = false
+        val mgr = AdultModeSecurityManager(
+            context = context,
+            ageProvider = FailClosedAgeAssuranceProvider,
+            clock = { fakeNowMs },
+            allowTestMode = true,
+        )
+        val store = AdultIsolatedStore(mgr)
+
+        composeRule.setContent {
+            AdultModeFeature(
+                security = mgr,
+                isolatedStore = store,
+                isUnlocked = false,
+                autoEnterTestMode = true,
+                onAuthenticated = { authenticated = true },
+                onLockAndClose = {},
+                onShowMessage = {},
+            )
+        }
+        composeRule.waitForIdle()
+
+        assertTrue(authenticated)
+        assertTrue(mgr.isTestModeSessionActive())
+        assertTrue(mgr.isSessionValid())
+        assertTrue(mgr.evaluateEligibility() is AdultEligibilityResult.VerificationRequired)
+        composeRule.onNodeWithTag("adult_test_mode_banner").assertIsDisplayed()
+        composeRule.onNodeWithText("TEST MODE").assertIsDisplayed()
+        composeRule.onNodeWithText("Age NOT verified", substring = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun releaseSimulation_hidesTestModeButtonAndIgnoresAutoEnter() {
+        var authenticated = false
+        val mgr = AdultModeSecurityManager(
+            context = context,
+            ageProvider = FailClosedAgeAssuranceProvider,
+            clock = { fakeNowMs },
+            allowTestMode = false,
+        )
+        val store = AdultIsolatedStore(mgr)
+
+        composeRule.setContent {
+            AdultModeFeature(
+                security = mgr,
+                isolatedStore = store,
+                isUnlocked = false,
+                autoEnterTestMode = true,
+                onAuthenticated = { authenticated = true },
+                onLockAndClose = {},
+                onShowMessage = {},
+            )
+        }
+        composeRule.waitForIdle()
+
+        assertTrue(!authenticated)
+        assertTrue(!mgr.isTestModeSessionActive())
+        assertTrue(composeRule.onAllNodesWithText("TEST MODE", substring = true).fetchSemanticsNodes().isEmpty())
+        composeRule.onNodeWithText("Separate, Encrypted Private Space").assertIsDisplayed()
+    }
 }

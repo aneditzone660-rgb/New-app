@@ -2,7 +2,9 @@ package com.kazistube.adultmode.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -15,6 +17,7 @@ import com.kazistube.adultmode.browser.AdultWebViewIsolation
 import com.kazistube.adultmode.data.AdultIsolatedStore
 import com.kazistube.adultmode.data.AdultModeRoute
 import com.kazistube.adultmode.security.AdultModeSecurityManager
+import com.kazistube.adultmode.ui.components.AdultTestModeBanner
 import com.kazistube.adultmode.ui.screens.AdultBookmarksScreen
 import com.kazistube.adultmode.ui.screens.AdultBrowserHomeScreen
 import com.kazistube.adultmode.ui.screens.AdultChangePinScreen
@@ -41,6 +44,7 @@ fun AdultModeFeature(
     isolatedStore: AdultIsolatedStore,
     isUnlocked: Boolean,
     isDarkTheme: Boolean = true,
+    autoEnterTestMode: Boolean = false,
     onAuthenticated: () -> Unit,
     onLockAndClose: () -> Unit,
     onShowMessage: (String) -> Unit,
@@ -48,6 +52,7 @@ fun AdultModeFeature(
 ) {
     val scope = rememberCoroutineScope()
     var lastEligibilityReason by remember { mutableStateOf<String?>(null) }
+    var isTestModeSession by remember { mutableStateOf(security.isTestModeSessionActive()) }
     val controller = remember(security, isolatedStore) {
         AdultModeController(
             security = security,
@@ -57,11 +62,29 @@ fun AdultModeFeature(
         )
     }
 
-    LaunchedEffect(isUnlocked) {
-        controller.syncWithUnlockState(isUnlocked)
+    val enterTestMode: () -> Unit = {
+        security.enterTestModeSession()
+            .onSuccess {
+                isTestModeSession = true
+                onAuthenticated()
+                controller.syncWithUnlockState(true)
+            }
+            .onFailure { err ->
+                onShowMessage(err.message ?: "TEST MODE is unavailable.")
+            }
+    }
+
+    LaunchedEffect(isUnlocked, autoEnterTestMode) {
+        if (!isUnlocked && autoEnterTestMode && security.isTestModeAvailable && !security.isSessionValid()) {
+            enterTestMode()
+        } else {
+            isTestModeSession = security.isTestModeSessionActive()
+            controller.syncWithUnlockState(isUnlocked)
+        }
     }
 
     val handleLockAndExit = {
+        isTestModeSession = false
         security.lockSession("USER_EXIT")
         AdultWebViewIsolation.clearIsolatedBrowserData(isolatedStore = isolatedStore)
         controller.clearSensitiveMemory()
@@ -69,6 +92,7 @@ fun AdultModeFeature(
     }
 
     val handleFullDeleteAndWipe = {
+        isTestModeSession = false
         AdultWebViewIsolation.clearIsolatedBrowserData(isolatedStore = isolatedStore)
         AdultWebViewIsolation.deleteIsolatedProfileIfSupported()
         security.emergencyResetAndWipe()
@@ -84,7 +108,14 @@ fun AdultModeFeature(
     }
 
     AdultModeTheme(isDarkTheme = isDarkTheme) {
-        Box(modifier = modifier.fillMaxSize()) {
+        Column(modifier = modifier.fillMaxSize()) {
+            if (isTestModeSession && security.isTestModeAvailable) {
+                AdultTestModeBanner(
+                    onExitTestMode = handleLockAndExit,
+                    modifier = Modifier.statusBarsPadding(),
+                )
+            }
+            Box(modifier = Modifier.weight(1f).fillMaxSize()) {
             when (controller.currentRoute) {
                 AdultModeRoute.INTRO -> AdultIntroScreen(
                     isolationStatus = controller.isolationStatus,
@@ -93,6 +124,7 @@ fun AdultModeFeature(
                         controller.navigate(AdultModeRoute.REGISTRATION)
                     },
                     onClose = handleLockAndExit,
+                    onEnterTestMode = if (security.isTestModeAvailable) enterTestMode else null,
                 )
 
                 AdultModeRoute.REGISTRATION -> AdultRegistrationScreen(
@@ -215,6 +247,7 @@ fun AdultModeFeature(
                     onConfirmDeleteAll = handleFullDeleteAndWipe,
                     onBack = { controller.popBack() },
                 )
+            }
             }
         }
     }

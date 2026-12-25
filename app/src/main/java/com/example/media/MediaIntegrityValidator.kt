@@ -132,13 +132,84 @@ object MediaIntegrityValidator {
         return null
     }
 
+    private val BLOCKED_CONTENT_TYPE_PREFIXES = listOf(
+        "text/html",
+        "application/xhtml",
+        "application/json",
+        "application/xml",
+        "text/xml",
+        "text/plain",
+        "text/css",
+        "application/javascript",
+        "text/javascript",
+    )
+
+    private val CONTENT_RANGE_REGEX = Regex(
+        "^bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)$",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /**
+     * Rejects non-media text/error MIME types before writing bytes to disk.
+     */
+    fun isBlockedMediaContentType(contentType: String): Boolean {
+        val normalized = contentType.substringBefore(';').trim().lowercase(Locale.ROOT)
+        if (normalized.isEmpty()) return false
+        return BLOCKED_CONTENT_TYPE_PREFIXES.any { normalized.startsWith(it) }
+    }
+
+    /**
+     * Validates an HTTP response to a byte-range request (EXT-X-BYTERANGE or resume).
+     * Returns null when valid, or a descriptive error reason when the server ignored
+     * Range (HTTP 200 full body) or returned a mismatched Content-Range slice.
+     */
+    fun validateByteRangeResponse(
+        httpCode: Int,
+        contentRangeHeader: String?,
+        expectedStart: Long,
+        expectedLength: Long? = null,
+    ): String? {
+        if (httpCode == 200) {
+            return "Server ignored Range header and returned HTTP 200 full body instead of partial byte range."
+        }
+        if (httpCode != 206) {
+            return "Expected HTTP 206 Partial Content for byte-range request, received HTTP $httpCode."
+        }
+        val header = contentRangeHeader?.trim().orEmpty()
+        if (header.isEmpty()) {
+            return "Server returned HTTP 206 without a Content-Range header."
+        }
+        val match = CONTENT_RANGE_REGEX.matchEntire(header)
+            ?: return "Invalid Content-Range header: $header"
+        val start = match.groupValues[1].toLongOrNull()
+            ?: return "Invalid Content-Range start offset: $header"
+        val end = match.groupValues[2].toLongOrNull()
+            ?: return "Invalid Content-Range end offset: $header"
+        if (end < start) {
+            return "Invalid Content-Range bounds (end < start): $header"
+        }
+        if (start != expectedStart) {
+            return "Content-Range start mismatch: expected $expectedStart, received $start ($header)."
+        }
+        if (expectedLength != null && expectedLength > 0L) {
+            val actualLength = (end - start) + 1L
+            if (actualLength != expectedLength) {
+                return "Content-Range length mismatch: expected $expectedLength bytes, received $actualLength bytes ($header)."
+            }
+        }
+        return null
+    }
+
     /**
      * Checks whether the beginning of a downloaded payload is actually an HTML/XML/JSON error page.
      */
     fun looksLikeTextErrorPayload(header: ByteArray, length: Int = header.size): Boolean {
         val sampleLen = length.coerceAtMost(256)
         if (sampleLen <= 0) return false
-        val text = String(header, 0, sampleLen, Charsets.UTF_8).trimStart().lowercase(Locale.ROOT)
+        val text = String(header, 0, sampleLen, Charsets.UTF_8)
+            .removePrefix("\uFEFF")
+            .trimStart()
+            .lowercase(Locale.ROOT)
         return text.startsWith("<!doctype") ||
             text.startsWith("<html") ||
             text.startsWith("<head") ||
@@ -147,21 +218,25 @@ object MediaIntegrityValidator {
             text.startsWith("{\"message") ||
             text.startsWith("access denied") ||
             text.startsWith("403 forbidden") ||
-            text.startsWith("404 not found")
+            text.startsWith("404 not found") ||
+            text.startsWith("410 gone") ||
+            text.startsWith("error:")
     }
 
     /**
-     * Validates an individual HLS media segment header before appending to the output file.
+     * Validates an individual HLS media or init segment header before appending to the output file.
      */
     fun isValidHlsSegmentHeader(header: ByteArray, length: Int): Boolean {
         if (length < 4) return false
         if (looksLikeTextErrorPayload(header, length)) return false
         // Standard MPEG-TS sync byte 0x47
         if (header[0] == 0x47.toByte()) return true
-        // Fragmented MP4 box (ftyp / moof / styp / sidx / emsg)
+        // Fragmented MP4 box (ftyp / moof / styp / sidx / emsg / moov / free / uuid / prft / mdat)
         if (length >= 8) {
             val box = String(header, 4, 4, Charsets.ISO_8859_1)
-            if (box in setOf("ftyp", "moof", "styp", "sidx", "emsg", "moov")) return true
+            if (box in setOf("ftyp", "moof", "styp", "sidx", "emsg", "moov", "free", "uuid", "prft", "mdat")) {
+                return true
+            }
         }
         // ADTS AAC or ID3 audio-only HLS segment
         val b0 = header[0].toInt() and 0xFF
@@ -174,9 +249,19 @@ object MediaIntegrityValidator {
     /**
      * Full validation of a completed temp file before moving it to Downloads or marking COMPLETED.
      */
-    fun validateDownloadedFile(file: File, expectedAudioOnly: Boolean): MediaValidationResult {
+    fun validateDownloadedFile(
+        file: File,
+        expectedAudioOnly: Boolean,
+        expectedTotalBytes: Long = -1L,
+    ): MediaValidationResult {
         if (!file.exists() || file.length() == 0L) {
             return MediaValidationResult(false, errorReason = "Downloaded file is empty (0 bytes).")
+        }
+        if (expectedTotalBytes > 0L && file.length() < expectedTotalBytes) {
+            return MediaValidationResult(
+                false,
+                errorReason = "Download is incomplete (${file.length()} of $expectedTotalBytes bytes received).",
+            )
         }
 
         val header = ByteArray(512)
