@@ -341,4 +341,166 @@ class AdultModeModuleTest {
         assertFalse(releaseMgr.isSessionValid())
         assertTrue(releaseMgr.evaluateEligibility() is AdultEligibilityResult.VerificationRequired)
     }
+
+    @Test
+    fun adultBrowserController_managesMultiTabs_blocksHttp_andCleansUpCallbacks() = kotlinx.coroutines.runBlocking {
+        val mgr = AdultModeSecurityManager(context, verifiedProvider) { fakeNowMs }
+        mgr.registerProfileAndPin(
+            AdultRegistrationDraft("Owner", "1990-01-01", "839204", "839204", confirmAdult18Plus = true)
+        ).getOrThrow()
+        val store = AdultIsolatedStore(mgr)
+        val closedTabIds = mutableListOf<String>()
+        var allClearedCalls = 0
+        val messages = mutableListOf<String>()
+
+        val controller = com.kazistube.adultmode.ui.AdultModeController(
+            security = mgr,
+            isolatedStore = store,
+            scope = this,
+            onShowMessage = { messages.add(it) },
+            onTabClosed = { closedTabIds.add(it) },
+            onAllTabsCleared = { allClearedCalls++ },
+        )
+        controller.syncWithUnlockState(true)
+
+        val firstTabId = controller.activeTabId
+        // Insecure HTTP link must be rejected with clear error on the active tab
+        controller.openUrlInActiveTab("http://example.org")
+        assertEquals("", controller.activeTab.url)
+        assertTrue(controller.activeTab.lastError?.contains("HTTP", ignoreCase = true) == true)
+
+        // Valid domain resolves to HTTPS and updates first tab independently
+        controller.openUrlInActiveTab("example.org")
+        assertEquals("https://example.org", controller.activeTab.url)
+        controller.onTabPageFinished(firstTabId, "https://example.org", "Example Domain", canBack = true, canFwd = false)
+        assertEquals("Example Domain", controller.activeTab.title)
+        assertTrue(controller.activeTab.canGoBack)
+
+        // Open second tab with a search query; first tab remains intact
+        controller.createNewTab()
+        val secondTabId = controller.activeTabId
+        assertTrue(secondTabId != firstTabId)
+        assertEquals(2, controller.tabs.size)
+        assertEquals("", controller.activeTab.url)
+
+        controller.openUrlInActiveTab("kotlin privacy browser")
+        assertTrue(controller.activeTab.url.startsWith("https://duckduckgo.com/?q="))
+        controller.onTabTitleChanged(secondTabId, "Privacy Search")
+
+        // Switch back to first tab — exact URL, title, and nav state preserved
+        controller.switchTab(firstTabId)
+        assertEquals(firstTabId, controller.activeTabId)
+        assertEquals("https://example.org", controller.activeTab.url)
+        assertEquals("Example Domain", controller.activeTab.title)
+        assertTrue(controller.activeTab.canGoBack)
+
+        // Closing second tab fires cleanup callback for WebView destruction
+        controller.closeTab(secondTabId)
+        assertEquals(1, controller.tabs.size)
+        assertTrue(closedTabIds.contains(secondTabId))
+
+        // Close all resets to a single blank Home tab and notifies cleanup
+        controller.closeAllTabs()
+        assertEquals(1, controller.tabs.size)
+        assertEquals("", controller.activeTab.url)
+        assertTrue(allClearedCalls >= 1)
+
+        // History was recorded cleanly in isolated encrypted store
+        assertTrue(store.getHistory().any { it.url == "https://example.org" })
+    }
+
+    @Test
+    fun isolatedDownloader_blocksErrorPayloads_andClearsTempOnSessionEnd() = kotlinx.coroutines.runBlocking {
+        // Error content-type validation
+        assertTrue(AdultWebViewIsolation.isBlockedDownloadContentType("text/html; charset=utf-8", "video.mp4"))
+        assertTrue(AdultWebViewIsolation.isBlockedDownloadContentType("application/json", "clip.webm"))
+        assertTrue(AdultWebViewIsolation.isBlockedDownloadContentType("text/plain", "doc.pdf"))
+        assertFalse(AdultWebViewIsolation.isBlockedDownloadContentType("video/mp4", "video.mp4"))
+        assertFalse(AdultWebViewIsolation.isBlockedDownloadContentType("application/pdf", "doc.pdf"))
+        assertFalse(AdultWebViewIsolation.isBlockedDownloadContentType("text/html", "saved_page.html"))
+
+        // Actionable HTTP status messages
+        assertTrue(AdultWebViewIsolation.formatHttpDownloadError(403).contains("403"))
+        assertTrue(AdultWebViewIsolation.formatHttpDownloadError(404).contains("404"))
+        assertTrue(AdultWebViewIsolation.formatHttpDownloadError(410).contains("410"))
+        assertTrue(AdultWebViewIsolation.formatHttpDownloadError(503).contains("503"))
+
+        val mgr = AdultModeSecurityManager(context, verifiedProvider) { fakeNowMs }
+        mgr.registerProfileAndPin(
+            AdultRegistrationDraft("Owner", "1990-01-01", "839204", "839204", confirmAdult18Plus = true)
+        ).getOrThrow()
+        val store = AdultIsolatedStore(mgr)
+
+        // Non-HTTPS and localhost downloads are blocked immediately
+        assertTrue(
+            AdultWebViewIsolation.downloadToIsolatedStorage("http://example.org/file.mp4", "file.mp4", store) {}.isFailure
+        )
+        assertTrue(
+            AdultWebViewIsolation.downloadToIsolatedStorage("https://localhost/file.mp4", "file.mp4", store) {}.isFailure
+        )
+
+        // Clearing session data wipes temp & cache but keeps user-saved isolated downloads intact
+        val tempFile = File(store.isolatedTempDir, "partial.part").apply { writeText("temp") }
+        val cacheFile = File(store.isolatedCacheDir, "thumb.cache").apply { writeText("cache") }
+        val savedDownload = store.createIsolatedDownloadTarget("saved.mp4").apply { writeText("video") }
+        AdultWebViewIsolation.clearIsolatedBrowserData(isolatedStore = store)
+        assertFalse(tempFile.exists())
+        assertFalse(cacheFile.exists())
+        assertTrue(savedDownload.exists())
+    }
+
+    @Test
+    fun starterAdultWebsites_seedOnce_areAllSafeHttps_persistDeletions_andRestoreCleanly() = kotlinx.coroutines.runBlocking {
+        // Every starter template must be a valid public HTTPS URL organized into a real category
+        assertTrue(AdultIsolatedStore.DEFAULT_SHORTCUT_TEMPLATES.size >= 10)
+        val categories = AdultIsolatedStore.DEFAULT_SHORTCUT_TEMPLATES.map { it.category }.toSet()
+        assertTrue(categories.containsAll(setOf("Streaming", "Education", "Wellness", "Forums", "General")))
+        AdultIsolatedStore.DEFAULT_SHORTCUT_TEMPLATES.forEach { tpl ->
+            assertTrue("Expected safe HTTPS URL for ${tpl.title}: ${tpl.url}", tpl.url.startsWith("https://"))
+            assertTrue("Expected safe URL for ${tpl.title}: ${tpl.url}", AdultIsolatedStore.isSafeDirectoryUrl(tpl.url))
+        }
+
+        val mgr = AdultModeSecurityManager(context, verifiedProvider) { fakeNowMs }
+        mgr.registerProfileAndPin(
+            AdultRegistrationDraft("Owner", "1990-01-01", "839204", "839204", confirmAdult18Plus = true)
+        ).getOrThrow()
+        val store = AdultIsolatedStore(mgr)
+
+        assertTrue(store.seedDefaultShortcutsIfNeeded())
+        val initialCount = store.getDirectorySites().size
+        assertEquals(AdultIsolatedStore.DEFAULT_SHORTCUT_TEMPLATES.size, initialCount)
+
+        // Deleting a starter shortcut must persist even when seedDefaultShortcutsIfNeeded runs again
+        val firstStarter = store.getDirectorySites().first()
+        store.removeDirectorySite(firstStarter.id).getOrThrow()
+        assertEquals(initialCount - 1, store.getDirectorySites().size)
+        assertFalse(store.seedDefaultShortcutsIfNeeded())
+        assertEquals(initialCount - 1, store.getDirectorySites().size)
+
+        // User-added shortcut survives restoreDefaultShortcuts()
+        val userSite = store.addDirectorySite("My Private Site", "https://example.org", "Custom", "Custom note").getOrThrow()
+        val restoredCount = store.restoreDefaultShortcuts().getOrThrow()
+        assertEquals(1, restoredCount)
+        assertEquals(initialCount + 1, store.getDirectorySites().size)
+        assertTrue(store.getDirectorySites().any { it.id == userSite.id })
+
+        // Controller opens shortcuts strictly inside isolated Adult Browser tabs and never auto-opens on launch
+        val controller = com.kazistube.adultmode.ui.AdultModeController(
+            security = mgr,
+            isolatedStore = store,
+            scope = this,
+            onShowMessage = {},
+        )
+        controller.syncWithUnlockState(true)
+        assertEquals("", controller.activeTab.url) // never auto-opens any website
+
+        val targetSite = controller.directory.first { it.title == "Internet Archive" }
+        controller.openUrlInActiveTab(targetSite.url)
+        assertEquals("https://archive.org", controller.activeTab.url)
+
+        val tabsBefore = controller.tabs.size
+        controller.createNewTab(userSite.url)
+        assertEquals(tabsBefore + 1, controller.tabs.size)
+        assertEquals("https://example.org", controller.activeTab.url)
+    }
 }

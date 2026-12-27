@@ -30,6 +30,7 @@ class AdultIsolatedStore(
     val isolatedTempDir: File get() = ensureSubDir(File(rootDir, "temp"))
 
     private val directoryFile: File get() = safeChild("directory.enc")
+    private val directorySeededFile: File get() = safeChild("directory_seeded.flag")
     private val categoriesFile: File get() = safeChild("categories.enc")
     private val bookmarksFile: File get() = safeChild("bookmarks.enc")
     private val historyFile: File get() = safeChild("history.enc")
@@ -200,6 +201,59 @@ class AdultIsolatedStore(
     fun removeDirectorySite(id: String): Result<Unit> {
         if (!security.isSessionValid()) return Result.failure(SecurityException("Authentication required."))
         return writeDirectory(getDirectorySites().filterNot { it.id == id })
+    }
+
+    /**
+     * Seeds starter HTTPS shortcuts ONCE per fresh Adult Mode directory so user deletions
+     * persist across app restarts and never automatically reappear.
+     */
+    fun seedDefaultShortcutsIfNeeded(): Boolean {
+        if (!security.isSessionValid()) return false
+        if (directorySeededFile.exists()) return false
+        val existing = getDirectorySites()
+        val seededList = if (existing.isEmpty()) {
+            buildStarterShortcuts()
+        } else {
+            val existingUrls = existing.map { it.url.lowercase() }.toSet()
+            existing + buildStarterShortcuts().filterNot { it.url.lowercase() in existingUrls }
+        }
+        val written = writeDirectory(seededList).isSuccess
+        if (written) {
+            runCatching { directorySeededFile.writeText("1", Charsets.UTF_8) }
+        }
+        return written
+    }
+
+    /**
+     * Adds back any missing starter shortcuts without removing user-added shortcuts.
+     */
+    fun restoreDefaultShortcuts(): Result<Int> {
+        if (!security.isSessionValid()) return Result.failure(SecurityException("Authentication required."))
+        val current = getDirectorySites()
+        val existingUrls = current.map { it.url.lowercase() }.toSet()
+        val missing = buildStarterShortcuts().filterNot { it.url.lowercase() in existingUrls }
+        return writeDirectory(current + missing).map {
+            runCatching { directorySeededFile.writeText("1", Charsets.UTF_8) }
+            security.touchSessionActivity()
+            missing.size
+        }
+    }
+
+    private fun buildStarterShortcuts(): List<AdultDirectorySite> {
+        val now = System.currentTimeMillis()
+        return DEFAULT_SHORTCUT_TEMPLATES.mapIndexedNotNull { idx, tpl ->
+            if (!isSafeDirectoryUrl(tpl.url)) return@mapIndexedNotNull null
+            AdultDirectorySite(
+                id = "starter_${tpl.key}",
+                title = tpl.title,
+                url = tpl.url,
+                logoUrl = "",
+                description = tpl.description,
+                category = tpl.category,
+                enabled = true,
+                addedAtMs = now + idx,
+            )
+        }
     }
 
     // ---- Bookmarks ----
@@ -400,7 +454,7 @@ class AdultIsolatedStore(
             val normalized = normalizeHttpsUrl(trimmed) ?: return null
             if (isBlockedUnsafeHost(normalized)) null else normalized
         } else {
-            val encoded = runCatching { URLEncoder.encode(trimmed, "UTF-8") }.getOrDefault(return null)
+            val encoded = runCatching { URLEncoder.encode(trimmed, "UTF-8") }.getOrElse { return null }
             val base = searchBaseUrl.ifBlank { "https://duckduckgo.com/?q=" }
             normalizeHttpsUrl("$base$encoded")
         }
@@ -500,7 +554,140 @@ class AdultIsolatedStore(
     }
 
     companion object {
-        val DEFAULT_CATEGORIES = listOf("General", "Wellness", "Education", "Streaming", "Forums", "Custom")
+        val DEFAULT_CATEGORIES = listOf("Streaming", "Education", "Wellness", "Forums", "General", "Custom")
+
+        data class StarterShortcutTemplate(
+            val key: String,
+            val title: String,
+            val url: String,
+            val category: String,
+            val description: String,
+        )
+
+        /**
+         * Safe, verified, official HTTPS starter shortcuts organized by category.
+         * Does not bundle explicit/NSFW tube sites; users can privately add any
+         * official HTTPS website to their encrypted directory at any time.
+         */
+        val DEFAULT_SHORTCUT_TEMPLATES: List<StarterShortcutTemplate> = listOf(
+            // Streaming & Media
+            StarterShortcutTemplate(
+                key = "archive",
+                title = "Internet Archive",
+                url = "https://archive.org",
+                category = "Streaming",
+                description = "Digital library of films, audio, books & archives",
+            ),
+            StarterShortcutTemplate(
+                key = "vimeo",
+                title = "Vimeo",
+                url = "https://vimeo.com",
+                category = "Streaming",
+                description = "Independent filmmakers, documentaries & video",
+            ),
+            StarterShortcutTemplate(
+                key = "twitch",
+                title = "Twitch",
+                url = "https://www.twitch.tv",
+                category = "Streaming",
+                description = "Live streaming channels & creator communities",
+            ),
+            StarterShortcutTemplate(
+                key = "newgrounds",
+                title = "Newgrounds",
+                url = "https://www.newgrounds.com",
+                category = "Streaming",
+                description = "Independent animation, art, audio & games",
+            ),
+            // Education
+            StarterShortcutTemplate(
+                key = "plannedparenthood",
+                title = "Planned Parenthood",
+                url = "https://www.plannedparenthood.org",
+                category = "Education",
+                description = "Sexual health & relationship education",
+            ),
+            StarterShortcutTemplate(
+                key = "kinsey",
+                title = "Kinsey Institute",
+                url = "https://kinseyinstitute.org",
+                category = "Education",
+                description = "Academic research on sexuality & relationships",
+            ),
+            StarterShortcutTemplate(
+                key = "scarleteen",
+                title = "Scarleteen",
+                url = "https://www.scarleteen.com",
+                category = "Education",
+                description = "Inclusive sex & relationship education guides",
+            ),
+            StarterShortcutTemplate(
+                key = "nhs_sexual_health",
+                title = "NHS Sexual Health",
+                url = "https://www.nhs.uk/live-well/sexual-health/",
+                category = "Education",
+                description = "Public sexual health guidance & FAQs",
+            ),
+            // Wellness
+            StarterShortcutTemplate(
+                key = "who_sexual_health",
+                title = "WHO Sexual Health",
+                url = "https://www.who.int/health-topics/sexual-health",
+                category = "Wellness",
+                description = "World Health Organization wellness resources",
+            ),
+            StarterShortcutTemplate(
+                key = "cdc_sexual_health",
+                title = "CDC Sexual Health",
+                url = "https://www.cdc.gov/sexual-health/",
+                category = "Wellness",
+                description = "Testing, prevention & reproductive health info",
+            ),
+            StarterShortcutTemplate(
+                key = "bedsider",
+                title = "Bedsider",
+                url = "https://www.bedsider.org",
+                category = "Wellness",
+                description = "Evidence-based birth control & wellness guide",
+            ),
+            // Forums & Communities
+            StarterShortcutTemplate(
+                key = "reddit",
+                title = "Reddit",
+                url = "https://www.reddit.com",
+                category = "Forums",
+                description = "Topic forums and community discussions",
+            ),
+            StarterShortcutTemplate(
+                key = "x",
+                title = "X",
+                url = "https://x.com",
+                category = "Forums",
+                description = "Real-time posts & public conversations",
+            ),
+            StarterShortcutTemplate(
+                key = "bluesky",
+                title = "Bluesky",
+                url = "https://bsky.app",
+                category = "Forums",
+                description = "Open social feed & topic communities",
+            ),
+            // General
+            StarterShortcutTemplate(
+                key = "duckduckgo",
+                title = "DuckDuckGo",
+                url = "https://duckduckgo.com",
+                category = "General",
+                description = "Privacy-focused web search engine",
+            ),
+            StarterShortcutTemplate(
+                key = "wikipedia",
+                title = "Wikipedia",
+                url = "https://www.wikipedia.org",
+                category = "General",
+                description = "Open multilingual reference encyclopedia",
+            ),
+        )
 
         private val BLOCKED_KEYWORDS = listOf(
             "phishing", "malware", "ransomware", "cp-", "csam", "childporn", "underage", "nonconsensual",

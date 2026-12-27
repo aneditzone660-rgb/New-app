@@ -194,6 +194,7 @@ internal fun AdultSiteAvatar(
     modifier: Modifier = Modifier,
 ) {
     val monogram = remember(title, url) { AdultIsolatedStore.extractMonogram(title, url) }
+    val accentBg = remember(title, url) { avatarColorFor(title.ifBlank { url }) }
     val shape = RoundedCornerShape(12.dp)
     if (logoUrl.isNotBlank() && AdultIsolatedStore.isSafeDirectoryUrl(logoUrl)) {
         SubcomposeAsyncImage(
@@ -203,13 +204,30 @@ internal fun AdultSiteAvatar(
             modifier = modifier
                 .size(size)
                 .clip(shape)
-                .background(MaterialTheme.colorScheme.primaryContainer),
-            loading = { MonogramBox(monogram, size, shape) },
-            error = { MonogramBox(monogram, size, shape) },
+                .background(accentBg),
+            loading = { MonogramBox(monogram, size, shape, accentBg) },
+            error = { MonogramBox(monogram, size, shape, accentBg) },
         )
     } else {
-        MonogramBox(monogram, size, shape, modifier)
+        MonogramBox(monogram, size, shape, accentBg, modifier)
     }
+}
+
+private val AVATAR_PALETTE = listOf(
+    Color(0xFF6D28D9), // Violet
+    Color(0xFFBE185D), // Rose Magenta
+    Color(0xFF0E7490), // Cyan Teal
+    Color(0xFF047857), // Emerald
+    Color(0xFFB45309), // Amber
+    Color(0xFF4338CA), // Indigo
+    Color(0xFF9F1239), // Crimson
+    Color(0xFF0369A1), // Sky Blue
+)
+
+private fun avatarColorFor(seed: String): Color {
+    val hash = seed.lowercase().hashCode()
+    val index = ((hash % AVATAR_PALETTE.size) + AVATAR_PALETTE.size) % AVATAR_PALETTE.size
+    return AVATAR_PALETTE[index]
 }
 
 @Composable
@@ -217,20 +235,21 @@ private fun MonogramBox(
     monogram: String,
     size: Dp,
     shape: RoundedCornerShape,
+    backgroundColor: Color,
     modifier: Modifier = Modifier,
 ) {
     Box(
         modifier = modifier
             .size(size)
             .clip(shape)
-            .background(MaterialTheme.colorScheme.primaryContainer),
+            .background(backgroundColor),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = monogram,
             style = MaterialTheme.typography.titleSmall,
             fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.onPrimaryContainer,
+            color = Color.White,
         )
     }
 }

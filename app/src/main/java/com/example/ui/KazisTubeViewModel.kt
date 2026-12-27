@@ -9,6 +9,7 @@ import android.webkit.WebStorage
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.KazisTubeApp
+import com.kazistube.adultmode.browser.AdultWebViewIsolation
 import com.example.data.db.AppSettingsEntity
 import com.example.data.db.BookmarkEntity
 import com.example.data.db.DownloadEntity
@@ -316,7 +317,7 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun lockAdultMode(reason: String = "MANUAL_LOCK") {
         adultSecurity.lockSession(reason)
-        adultStore.clearTempAndCache()
+        AdultWebViewIsolation.clearIsolatedBrowserData(isolatedStore = adultStore)
         _isAdultModeUnlocked.value = false
     }
 

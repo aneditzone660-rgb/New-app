@@ -10,11 +10,13 @@ import androidx.webkit.WebViewFeature
 import com.kazistube.adultmode.data.AdultBrowserIsolationStatus
 import com.kazistube.adultmode.data.AdultIsolatedStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.coroutineContext
 
 /**
  * Manages real Android WebView profile isolation using AndroidX WebKit `ProfileStore`
@@ -23,7 +25,24 @@ import java.util.concurrent.TimeUnit
  */
 object AdultWebViewIsolation {
     const val PROFILE_NAME = "kazistube_adult_isolated_v1"
+    const val ISOLATED_USER_AGENT =
+        "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
     private const val MAX_DOWNLOAD_BYTES = 500L * 1024L * 1024L // 500 MB safety cap
+
+    private val BINARY_OR_MEDIA_EXTENSIONS = setOf(
+        "mp4", "m4v", "webm", "mkv", "avi", "mov",
+        "mp3", "m4a", "ogg", "aac", "wav", "flac",
+        "pdf", "zip", "jpg", "jpeg", "png", "webp", "gif",
+    )
+
+    private val BLOCKED_DOWNLOAD_CONTENT_TYPES = setOf(
+        "text/html",
+        "application/xhtml+xml",
+        "application/json",
+        "application/xml",
+        "text/xml",
+        "text/plain",
+    )
 
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -74,7 +93,7 @@ object AdultWebViewIsolation {
 
     /**
      * Returns the isolated profile's CookieManager when MULTI_PROFILE is supported;
-     * otherwise returns the shared CookieManager strictly for ephemeral cleanup warnings.
+     * otherwise returns null so normal browser cookies are never read or leaked.
      */
     fun getIsolatedCookieManager(): CookieManager? {
         return if (isMultiProfileSupported()) {
@@ -86,6 +105,18 @@ object AdultWebViewIsolation {
         }
     }
 
+    fun destroyWebViewSafely(webView: WebView?) {
+        if (webView == null) return
+        runCatching {
+            webView.stopLoading()
+            webView.loadUrl("about:blank")
+            webView.clearCache(true)
+            webView.clearHistory()
+            webView.clearFormData()
+            webView.destroy()
+        }
+    }
+
     /**
      * Clears ONLY the Adult Mode WebView profile's cookies, storage, and cache.
      * Never wipes normal KazisTube browser cookies when MULTI_PROFILE is supported.
@@ -94,11 +125,24 @@ object AdultWebViewIsolation {
         activeWebView: WebView? = null,
         isolatedStore: AdultIsolatedStore,
     ) {
+        clearIsolatedBrowserData(
+            activeWebViews = listOfNotNull(activeWebView),
+            isolatedStore = isolatedStore,
+        )
+    }
+
+    fun clearIsolatedBrowserData(
+        activeWebViews: Collection<WebView>,
+        isolatedStore: AdultIsolatedStore,
+    ) {
         isolatedStore.clearTempAndCache()
-        runCatching {
-            activeWebView?.clearCache(true)
-            activeWebView?.clearHistory()
-            activeWebView?.clearFormData()
+        activeWebViews.forEach { wv ->
+            runCatching {
+                wv.stopLoading()
+                wv.clearCache(true)
+                wv.clearHistory()
+                wv.clearFormData()
+            }
         }
         if (isMultiProfileSupported()) {
             runCatching {
@@ -128,30 +172,60 @@ object AdultWebViewIsolation {
         }
     }
 
+    fun isBlockedDownloadContentType(contentType: String?, fileName: String): Boolean {
+        val baseMime = contentType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+        if (baseMime.isEmpty()) return false
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        return ext in BINARY_OR_MEDIA_EXTENSIONS && baseMime in BLOCKED_DOWNLOAD_CONTENT_TYPES
+    }
+
+    fun formatHttpDownloadError(code: Int): String = when (code) {
+        401 -> "Download unauthorized (HTTP 401). Sign in or refresh the page."
+        403 -> "Access denied (HTTP 403). The link may require an active session or be expired."
+        404 -> "File not found (HTTP 404)."
+        410 -> "Download link expired (HTTP 410)."
+        429 -> "Too many requests (HTTP 429). Please retry later."
+        in 500..599 -> "Server error (HTTP $code). Please retry later."
+        else -> "HTTP $code while downloading file."
+    }
+
     /**
      * Downloads a user-requested public HTTPS asset strictly inside the isolated downloads folder
      * (never written to MediaStore, Gallery, or public Downloads).
+     * Cookies are attached ONLY from the isolated WebView profile — never from the normal browser.
      */
     suspend fun downloadToIsolatedStorage(
         url: String,
         suggestedFileName: String,
         isolatedStore: AdultIsolatedStore,
+        referer: String? = null,
         onProgress: (percent: Int) -> Unit,
     ): Result<File> = withContext(Dispatchers.IO) {
         if (!AdultIsolatedStore.isSafeDirectoryUrl(url)) {
             return@withContext Result.failure(SecurityException("Only safe public HTTPS downloads are allowed."))
         }
         runCatching {
-            val request = Request.Builder()
+            val reqBuilder = Request.Builder()
                 .url(url)
-                .header("User-Agent", "KazisTube-Isolated/1.0")
-                .build()
-            val response = httpClient.newCall(request).execute()
+                .header("User-Agent", ISOLATED_USER_AGENT)
+            if (!referer.isNullOrBlank() && AdultIsolatedStore.isSafeDirectoryUrl(referer)) {
+                reqBuilder.header("Referer", referer)
+            }
+            // Strictly read cookies ONLY from the isolated profile when supported
+            val isolatedCookie = runCatching { getIsolatedCookieManager()?.getCookie(url) }.getOrNull()
+            if (!isolatedCookie.isNullOrBlank()) {
+                reqBuilder.header("Cookie", isolatedCookie)
+            }
+            val response = httpClient.newCall(reqBuilder.build()).execute()
             response.use { resp ->
-                if (!resp.isSuccessful) error("HTTP ${resp.code} while downloading file.")
+                if (!resp.isSuccessful) error(formatHttpDownloadError(resp.code))
                 val finalUrl = resp.request.url.toString()
                 if (!AdultIsolatedStore.isSafeDirectoryUrl(finalUrl)) {
                     throw SecurityException("Redirected to an unsafe or non-HTTPS destination.")
+                }
+                val contentType = resp.header("Content-Type")
+                if (isBlockedDownloadContentType(contentType, suggestedFileName)) {
+                    error("Server returned a webpage or error payload ($contentType) instead of a downloadable file.")
                 }
                 val body = resp.body ?: error("Empty response body.")
                 val contentLength = body.contentLength()
@@ -167,6 +241,7 @@ object AdultWebViewIsolation {
                             var total = 0L
                             var lastPct = -1
                             while (true) {
+                                coroutineContext.ensureActive()
                                 val read = input.read(buf)
                                 if (read <= 0) break
                                 total += read

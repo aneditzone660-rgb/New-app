@@ -24,6 +24,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bookmarks
 import androidx.compose.material.icons.rounded.Category
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Download
@@ -32,6 +33,7 @@ import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.OpenInBrowser
+import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -108,10 +110,16 @@ internal fun AdultDirectoryScreen(
     Scaffold(
         topBar = {
             AdultTopBar(
-                title = "Website Directory",
-                subtitle = if (ownerMode) "Owner Management Active" else "${filteredSites.size} site(s)",
+                title = "Adult Websites Directory",
+                subtitle = if (ownerMode) "Owner Management Active" else "${filteredSites.size} shortcut(s)",
                 onBack = onBack,
                 actions = {
+                    IconButton(
+                        onClick = { controller.restoreDefaultShortcuts() },
+                        modifier = Modifier.testTag("adult_directory_restore_defaults"),
+                    ) {
+                        Icon(Icons.Rounded.Restore, contentDescription = "Restore starter shortcuts")
+                    }
                     IconButton(onClick = { showCategoriesDialog = true }) {
                         Icon(Icons.Rounded.Category, contentDescription = "Manage categories")
                     }
@@ -135,8 +143,15 @@ internal fun AdultDirectoryScreen(
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
-                placeholder = { Text("Search directory sites…") },
+                placeholder = { Text("Search adult websites…") },
                 leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                trailingIcon = if (searchQuery.isNotEmpty()) {
+                    {
+                        IconButton(onClick = { searchQuery = "" }) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Clear search")
+                        }
+                    }
+                } else null,
                 singleLine = true,
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier
@@ -183,7 +198,7 @@ internal fun AdultDirectoryScreen(
                 AdultEmptyState(
                     icon = Icons.Rounded.Language,
                     title = "No websites in this view",
-                    description = "KazisTube never preloads unverified or explicit sites. Tap + to add official HTTPS websites with optional logo URLs.",
+                    description = "Try clearing your search, tap + to add an official HTTPS website shortcut, or restore starter shortcuts from the top bar.",
                     actionLabel = "Add Website",
                     onAction = { showAddDialog = true },
                 )
@@ -260,16 +275,20 @@ internal fun AdultDirectoryScreen(
                                                 checked = site.enabled,
                                                 onCheckedChange = { controller.setDirectorySiteEnabled(site.id, it) },
                                             )
-                                            IconButton(onClick = { showEditorFor = site }) {
-                                                Icon(Icons.Rounded.Edit, contentDescription = "Edit site")
-                                            }
-                                            IconButton(onClick = { deleteCandidate = site }) {
-                                                Icon(Icons.Rounded.Delete, contentDescription = "Delete site", tint = AdultRose)
-                                            }
-                                        } else {
-                                            IconButton(onClick = { controller.openUrlInActiveTab(site.url) }) {
-                                                Icon(Icons.Rounded.OpenInBrowser, contentDescription = "Open website")
-                                            }
+                                        }
+                                        IconButton(onClick = { showEditorFor = site }) {
+                                            Icon(Icons.Rounded.Edit, contentDescription = "Edit site")
+                                        }
+                                        IconButton(onClick = { deleteCandidate = site }) {
+                                            Icon(Icons.Rounded.Delete, contentDescription = "Delete site", tint = AdultRose)
+                                        }
+                                        IconButton(
+                                            onClick = {
+                                                if (site.enabled) controller.openUrlInActiveTab(site.url)
+                                                else onShowMessage("Enable this website in Owner mode to open it.")
+                                            },
+                                        ) {
+                                            Icon(Icons.Rounded.OpenInBrowser, contentDescription = "Open in Adult Browser")
                                         }
                                     }
                                 }
@@ -334,7 +353,7 @@ internal fun AdultDirectoryScreen(
 }
 
 @Composable
-private fun DirectorySiteEditorDialog(
+internal fun DirectorySiteEditorDialog(
     existing: AdultDirectorySite?,
     categories: List<String>,
     onDismiss: () -> Unit,
@@ -349,7 +368,7 @@ private fun DirectorySiteEditorDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (existing == null) "Add Website" else "Edit Website", fontWeight = FontWeight.SemiBold) },
+        title = { Text(if (existing == null) "Add Website Shortcut" else "Edit Website Shortcut", fontWeight = FontWeight.SemiBold) },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -360,7 +379,9 @@ private fun DirectorySiteEditorDialog(
                     onValueChange = { title = it.take(80) },
                     label = { Text("Website Name") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("adult_site_editor_title"),
                 )
                 OutlinedTextField(
                     value = url,
@@ -368,22 +389,28 @@ private fun DirectorySiteEditorDialog(
                     label = { Text("Official HTTPS URL *") },
                     placeholder = { Text("https://example.org") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("adult_site_editor_url"),
                 )
                 OutlinedTextField(
                     value = logoUrl,
                     onValueChange = { logoUrl = it.trim() },
                     label = { Text("Verified HTTPS Logo URL (optional)") },
-                    supportingText = { Text("Leave blank to display a clean monogram badge.") },
+                    supportingText = { Text("Leave blank to display a color-coded monogram icon.") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("adult_site_editor_logo"),
                 )
                 OutlinedTextField(
                     value = description,
                     onValueChange = { description = it.take(200) },
                     label = { Text("Description (optional)") },
                     maxLines = 2,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("adult_site_editor_desc"),
                 )
                 Text("Category", style = MaterialTheme.typography.labelLarge)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -406,7 +433,10 @@ private fun DirectorySiteEditorDialog(
             }
         },
         confirmButton = {
-            Button(onClick = { onSave(title, url, category, description, logoUrl, enabled) }) {
+            Button(
+                onClick = { onSave(title, url, category, description, logoUrl, enabled) },
+                modifier = Modifier.testTag("adult_site_editor_save"),
+            ) {
                 Text("Save")
             }
         },
@@ -722,7 +752,14 @@ internal fun AdultDownloadsScreen(
                                             Text("Dismiss")
                                         }
                                     } else {
-                                        Text("${task.progressPercent}%", style = MaterialTheme.typography.labelSmall)
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text("${task.progressPercent}%", style = MaterialTheme.typography.labelSmall)
+                                            TextButton(
+                                                onClick = { controller.cancelActiveDownload(task.id) },
+                                            ) {
+                                                Text("Cancel", color = AdultRose)
+                                            }
+                                        }
                                     }
                                 }
                                 if (!task.isFinished) {

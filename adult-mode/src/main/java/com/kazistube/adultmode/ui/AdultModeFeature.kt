@@ -1,11 +1,13 @@
 package com.kazistube.adultmode.ui
 
+import android.webkit.WebView
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -51,14 +53,38 @@ fun AdultModeFeature(
     modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
+    val webViewPool = remember { mutableMapOf<String, WebView>() }
     var lastEligibilityReason by remember { mutableStateOf<String?>(null) }
     var isTestModeSession by remember { mutableStateOf(security.isTestModeSessionActive()) }
+    var wasUnlocked by remember { mutableStateOf(isUnlocked) }
+
+    val destroyAndClearAllWebViews: () -> Unit = remember(isolatedStore) {
+        {
+            val snapshot = webViewPool.values.toList()
+            webViewPool.clear()
+            AdultWebViewIsolation.clearIsolatedBrowserData(
+                activeWebViews = snapshot,
+                isolatedStore = isolatedStore,
+            )
+            snapshot.forEach { AdultWebViewIsolation.destroyWebViewSafely(it) }
+        }
+    }
+
     val controller = remember(security, isolatedStore) {
         AdultModeController(
             security = security,
             isolatedStore = isolatedStore,
             scope = scope,
             onShowMessage = onShowMessage,
+            onTabClosed = { tabId ->
+                val removed = webViewPool.remove(tabId)
+                AdultWebViewIsolation.destroyWebViewSafely(removed)
+            },
+            onAllTabsCleared = {
+                val snapshot = webViewPool.values.toList()
+                webViewPool.clear()
+                snapshot.forEach { AdultWebViewIsolation.destroyWebViewSafely(it) }
+            },
         )
     }
 
@@ -75,6 +101,11 @@ fun AdultModeFeature(
     }
 
     LaunchedEffect(isUnlocked, autoEnterTestMode) {
+        if (!isUnlocked && wasUnlocked) {
+            // Session transitioned unlocked -> locked (e.g., timeout, background, external lock)
+            destroyAndClearAllWebViews()
+        }
+        wasUnlocked = isUnlocked
         if (!isUnlocked && autoEnterTestMode && security.isTestModeAvailable && !security.isSessionValid()) {
             enterTestMode()
         } else {
@@ -83,17 +114,23 @@ fun AdultModeFeature(
         }
     }
 
+    DisposableEffect(Unit) {
+        onDispose {
+            destroyAndClearAllWebViews()
+        }
+    }
+
     val handleLockAndExit = {
         isTestModeSession = false
         security.lockSession("USER_EXIT")
-        AdultWebViewIsolation.clearIsolatedBrowserData(isolatedStore = isolatedStore)
+        destroyAndClearAllWebViews()
         controller.clearSensitiveMemory()
         onLockAndClose()
     }
 
     val handleFullDeleteAndWipe = {
         isTestModeSession = false
-        AdultWebViewIsolation.clearIsolatedBrowserData(isolatedStore = isolatedStore)
+        destroyAndClearAllWebViews()
         AdultWebViewIsolation.deleteIsolatedProfileIfSupported()
         security.emergencyResetAndWipe()
         controller.clearSensitiveMemory()
@@ -174,6 +211,7 @@ fun AdultModeFeature(
 
                 AdultModeRoute.BROWSER_HOME -> AdultBrowserHomeScreen(
                     controller = controller,
+                    webViewPool = webViewPool,
                     onLockAndClose = handleLockAndExit,
                     onShowMessage = onShowMessage,
                 )
@@ -216,6 +254,7 @@ fun AdultModeFeature(
                     controller = controller,
                     onPinChangedLock = {
                         security.lockSession("PIN_CHANGED")
+                        destroyAndClearAllWebViews()
                         controller.clearSensitiveMemory()
                         onShowMessage("Adult Mode locked. Sign in with your new PIN.")
                         onLockAndClose()
@@ -226,9 +265,7 @@ fun AdultModeFeature(
 
                 AdultModeRoute.DISABLE_CONFIRM -> AdultDisableConfirmScreen(
                     onConfirmDisable = { keepAccount, wipeData ->
-                        if (wipeData) {
-                            AdultWebViewIsolation.clearIsolatedBrowserData(isolatedStore = isolatedStore)
-                        }
+                        destroyAndClearAllWebViews()
                         security.disableModule(
                             wipeIsolatedData = wipeData,
                             keepAccountForReenable = keepAccount,

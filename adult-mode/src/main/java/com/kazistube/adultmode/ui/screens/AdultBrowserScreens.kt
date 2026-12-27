@@ -1,6 +1,7 @@
 package com.kazistube.adultmode.ui.screens
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.graphics.Bitmap
 import android.net.http.SslError
 import android.os.Build
@@ -29,11 +30,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -41,13 +42,17 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.Bookmarks
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Language
@@ -59,29 +64,36 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Tab
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -90,13 +102,18 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.kazistube.adultmode.browser.AdultWebViewIsolation
+import com.kazistube.adultmode.data.AdultDirectorySite
 import com.kazistube.adultmode.data.AdultIsolatedStore
 import com.kazistube.adultmode.data.AdultModeRoute
+import com.kazistube.adultmode.data.AdultModeSettings
+import java.net.URI
 import com.kazistube.adultmode.ui.AdultAmber
 import com.kazistube.adultmode.ui.AdultAmberContainer
 import com.kazistube.adultmode.ui.AdultEmerald
 import com.kazistube.adultmode.ui.AdultEmeraldContainer
 import com.kazistube.adultmode.ui.AdultModeController
+import com.kazistube.adultmode.ui.AdultRose
+import com.kazistube.adultmode.ui.AdultRoseContainer
 import com.kazistube.adultmode.ui.components.AdultBadgePill
 import com.kazistube.adultmode.ui.components.AdultConfirmDialog
 import com.kazistube.adultmode.ui.components.AdultEmptyState
@@ -107,56 +124,65 @@ import com.kazistube.adultmode.ui.components.AdultTopBar
 @Composable
 internal fun AdultBrowserHomeScreen(
     controller: AdultModeController,
+    webViewPool: MutableMap<String, WebView>,
     onLockAndClose: () -> Unit,
     onShowMessage: (String) -> Unit,
 ) {
     val activeTab = controller.activeTab
     val settings = controller.settings
     val isolation = controller.isolationStatus
-    val isBookmarked = controller.bookmarks.any { it.url.equals(activeTab.url, ignoreCase = true) }
+    val focusManager = LocalFocusManager.current
+    val isBookmarked = activeTab.url.isNotBlank() &&
+        controller.bookmarks.any { it.url.equals(activeTab.url, ignoreCase = true) }
 
-    var addressText by remember(activeTab.id, activeTab.url) { mutableStateOf(activeTab.url) }
+    var addressText by remember(activeTab.id) { mutableStateOf(activeTab.url) }
+    var isAddressFocused by remember { mutableStateOf(false) }
     var menuExpanded by remember { mutableStateOf(false) }
-    var pendingDownload by remember { mutableStateOf<Pair<String, String>?>(null) }
-    var webViewRef by remember { mutableStateOf<WebView?>(null) }
-    var multiProfileApplied by remember { mutableStateOf(false) }
+    var showDownloadUrlDialog by remember { mutableStateOf(false) }
+    var pendingDownload by remember { mutableStateOf<Triple<String, String, String?>?>(null) }
 
-    LaunchedEffect(controller.webLoadCommandId) {
-        val target = controller.webLoadCommandUrl
-        if (target != null) {
-            if (target.isBlank()) {
-                webViewRef?.stopLoading()
-                webViewRef?.loadUrl("about:blank")
-            } else {
-                webViewRef?.loadUrl(target)
+    // Adult Websites homepage shortcut directory state
+    var shortcutSearchQuery by remember { mutableStateOf("") }
+    var selectedShortcutCategory by remember { mutableStateOf("All") }
+    var showAddShortcutDialog by remember { mutableStateOf(false) }
+    var editingShortcut by remember { mutableStateOf<AdultDirectorySite?>(null) }
+    var deleteShortcutCandidate by remember { mutableStateOf<AdultDirectorySite?>(null) }
+
+    LaunchedEffect(activeTab.id, activeTab.url, isAddressFocused) {
+        if (!isAddressFocused) {
+            addressText = activeTab.url
+        }
+    }
+
+    // Consume forced navigation commands strictly for the targeted tab
+    LaunchedEffect(controller.webLoadCommandId, activeTab.id) {
+        val cmdId = controller.webLoadCommandId
+        val targetTabId = controller.webLoadCommandTabId
+        val targetUrl = controller.webLoadCommandUrl
+        if (targetTabId == activeTab.id && targetUrl != null) {
+            val wv = webViewPool[targetTabId]
+            if (wv != null) {
+                if (targetUrl.isBlank()) {
+                    wv.stopLoading()
+                    wv.loadUrl("about:blank")
+                } else {
+                    wv.loadUrl(targetUrl)
+                }
+                controller.consumeWebLoadCommand(cmdId)
             }
         }
     }
 
-    LaunchedEffect(settings.javaScriptEnabled, settings.blockThirdPartyCookies, settings.safeBrowsingEnabled) {
-        webViewRef?.let { wv ->
-            wv.settings.javaScriptEnabled = settings.javaScriptEnabled
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                wv.settings.safeBrowsingEnabled = settings.safeBrowsingEnabled
-            }
-            val cm = AdultWebViewIsolation.getIsolatedCookieManager()
-            if (cm != null) {
-                cm.setAcceptThirdPartyCookies(wv, !settings.blockThirdPartyCookies)
-            } else if (AdultWebViewIsolation.isMultiProfileSupported()) {
-                runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(wv, !settings.blockThirdPartyCookies) }
-            }
+    // Keep security & privacy settings synchronized across every open isolated tab WebView
+    LaunchedEffect(settings.javaScriptEnabled, settings.blockThirdPartyCookies, settings.safeBrowsingEnabled, webViewPool.size) {
+        webViewPool.values.forEach { wv ->
+            applyIsolatedWebViewSettings(wv, settings)
         }
     }
 
-    DisposableEffect(Unit) {
-        onDispose {
-            runCatching {
-                webViewRef?.stopLoading()
-                webViewRef?.loadUrl("about:blank")
-                webViewRef?.destroy()
-            }
-            webViewRef = null
-        }
+    val submitAddress: () -> Unit = {
+        focusManager.clearFocus()
+        controller.openUrlInActiveTab(addressText)
     }
 
     Scaffold(
@@ -170,7 +196,10 @@ internal fun AdultBrowserHomeScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         IconButton(
-                            onClick = { controller.navigateActiveTabHome() },
+                            onClick = {
+                                focusManager.clearFocus()
+                                controller.navigateActiveTabHome()
+                            },
                             modifier = Modifier.testTag("adult_browser_home_button"),
                         ) {
                             Icon(Icons.Rounded.Home, contentDescription = "Adult Browser Home")
@@ -178,7 +207,7 @@ internal fun AdultBrowserHomeScreen(
                         OutlinedTextField(
                             value = addressText,
                             onValueChange = { addressText = it },
-                            placeholder = { Text("Search or enter HTTPS URL", maxLines = 1) },
+                            placeholder = { Text("Search or HTTPS URL", maxLines = 1) },
                             singleLine = true,
                             leadingIcon = {
                                 Icon(
@@ -188,19 +217,46 @@ internal fun AdultBrowserHomeScreen(
                                     modifier = Modifier.size(18.dp),
                                 )
                             },
-                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                            keyboardActions = KeyboardActions(
-                                onGo = {
-                                    controller.openUrlInActiveTab(addressText)
+                            trailingIcon = {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (addressText.isNotEmpty() && isAddressFocused) {
+                                        IconButton(
+                                            onClick = { addressText = "" },
+                                            modifier = Modifier.testTag("adult_browser_clear_url_button"),
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.Close,
+                                                contentDescription = "Clear URL",
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                    }
+                                    IconButton(
+                                        onClick = submitAddress,
+                                        modifier = Modifier.testTag("adult_browser_go_button"),
+                                    ) {
+                                        Icon(
+                                            Icons.AutoMirrored.Rounded.ArrowForward,
+                                            contentDescription = "Open URL or search",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    }
                                 }
-                            ),
+                            },
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                            keyboardActions = KeyboardActions(onGo = { submitAddress() }),
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier
                                 .weight(1f)
+                                .onFocusChanged { isAddressFocused = it.isFocused }
                                 .testTag("adult_browser_url_input"),
                         )
                         IconButton(
-                            onClick = { controller.navigate(AdultModeRoute.TABS) },
+                            onClick = {
+                                focusManager.clearFocus()
+                                controller.navigate(AdultModeRoute.TABS)
+                            },
                             modifier = Modifier.testTag("adult_browser_tabs_button"),
                         ) {
                             Surface(
@@ -214,6 +270,7 @@ internal fun AdultBrowserHomeScreen(
                                         text = controller.tabs.size.coerceAtMost(99).toString(),
                                         style = MaterialTheme.typography.labelSmall,
                                         fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.testTag("adult_browser_tab_count"),
                                     )
                                 }
                             }
@@ -229,6 +286,11 @@ internal fun AdultBrowserHomeScreen(
                                 expanded = menuExpanded,
                                 onDismissRequest = { menuExpanded = false },
                             ) {
+                                DropdownMenuItem(
+                                    text = { Text("New Tab") },
+                                    leadingIcon = { Icon(Icons.Rounded.Add, contentDescription = null) },
+                                    onClick = { menuExpanded = false; controller.createNewTab() },
+                                )
                                 DropdownMenuItem(
                                     text = { Text("Website Directory") },
                                     leadingIcon = { Icon(Icons.Rounded.Language, contentDescription = null) },
@@ -248,6 +310,11 @@ internal fun AdultBrowserHomeScreen(
                                     text = { Text("Isolated Downloads") },
                                     leadingIcon = { Icon(Icons.Rounded.Download, contentDescription = null) },
                                     onClick = { menuExpanded = false; controller.navigate(AdultModeRoute.DOWNLOADS) },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Download HTTPS Link") },
+                                    leadingIcon = { Icon(Icons.Rounded.Download, contentDescription = null) },
+                                    onClick = { menuExpanded = false; showDownloadUrlDialog = true },
                                 )
                                 DropdownMenuItem(
                                     text = { Text("Adult Mode Settings") },
@@ -283,27 +350,43 @@ internal fun AdultBrowserHomeScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     IconButton(
-                        onClick = { webViewRef?.goBack() },
+                        onClick = {
+                            val wv = webViewPool[activeTab.id]
+                            if (wv?.canGoBack() == true) wv.goBack()
+                        },
                         enabled = activeTab.canGoBack && activeTab.url.isNotBlank(),
+                        modifier = Modifier.testTag("adult_browser_back_button"),
                     ) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
                     }
                     IconButton(
-                        onClick = { webViewRef?.goForward() },
+                        onClick = {
+                            val wv = webViewPool[activeTab.id]
+                            if (wv?.canGoForward() == true) wv.goForward()
+                        },
                         enabled = activeTab.canGoForward && activeTab.url.isNotBlank(),
+                        modifier = Modifier.testTag("adult_browser_forward_button"),
                     ) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowForward, contentDescription = "Forward")
                     }
                     IconButton(
                         onClick = {
-                            if (activeTab.url.isNotBlank()) {
-                                webViewRef?.reload()
+                            val wv = webViewPool[activeTab.id]
+                            if (activeTab.isLoading && activeTab.url.isNotBlank()) {
+                                wv?.stopLoading()
+                                controller.onTabProgress(activeTab.id, 100)
+                            } else if (activeTab.url.isNotBlank()) {
+                                controller.retryActiveTab()
                             } else {
                                 controller.refreshAll()
                             }
                         },
+                        modifier = Modifier.testTag("adult_browser_reload_button"),
                     ) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = "Refresh")
+                        Icon(
+                            imageVector = if (activeTab.isLoading && activeTab.url.isNotBlank()) Icons.Rounded.Close else Icons.Rounded.Refresh,
+                            contentDescription = if (activeTab.isLoading && activeTab.url.isNotBlank()) "Stop loading" else "Reload",
+                        )
                     }
                     IconButton(
                         onClick = {
@@ -313,6 +396,7 @@ internal fun AdultBrowserHomeScreen(
                                 controller.navigate(AdultModeRoute.BOOKMARKS)
                             }
                         },
+                        modifier = Modifier.testTag("adult_browser_bookmark_button"),
                     ) {
                         Icon(
                             imageVector = if (isBookmarked) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
@@ -334,129 +418,102 @@ internal fun AdultBrowserHomeScreen(
                 .fillMaxSize()
                 .padding(padding),
         ) {
-            // Isolated WebView stays mounted in background for active navigation, hidden when showing Home dashboard
-            AndroidView(
-                modifier = if (activeTab.url.isBlank()) Modifier.size(0.dp) else Modifier.fillMaxSize(),
-                factory = { ctx ->
-                    WebView(ctx).apply {
-                        layoutParams = ViewGroup.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                        )
-                        multiProfileApplied = AdultWebViewIsolation.attachIsolatedProfile(this)
-                        this.settings.apply {
-                            javaScriptEnabled = settings.javaScriptEnabled
-                            domStorageEnabled = multiProfileApplied
-                            databaseEnabled = false
-                            cacheMode = if (multiProfileApplied) WebSettings.LOAD_DEFAULT else WebSettings.LOAD_NO_CACHE
-                            allowFileAccess = false
-                            allowContentAccess = false
-                            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                            setSupportMultipleWindows(false)
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                safeBrowsingEnabled = settings.safeBrowsingEnabled
-                            }
-                        }
-                        val isolatedCookies = AdultWebViewIsolation.getIsolatedCookieManager()
-                        if (isolatedCookies != null) {
-                            isolatedCookies.setAcceptCookie(true)
-                            isolatedCookies.setAcceptThirdPartyCookies(this, !settings.blockThirdPartyCookies)
-                        }
-                        webChromeClient = object : WebChromeClient() {
-                            override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                                controller.onTabProgress(controller.activeTabId, newProgress)
-                            }
-                        }
-                        webViewClient = object : WebViewClient() {
-                            override fun shouldOverrideUrlLoading(
-                                view: WebView?,
-                                request: WebResourceRequest?,
-                            ): Boolean {
-                                val nextUrl = request?.url?.toString().orEmpty()
-                                if (nextUrl == "about:blank") return false
-                                return if (AdultIsolatedStore.isSafeDirectoryUrl(nextUrl)) {
-                                    false
+            // Each open tab owns a dedicated isolated WebView retained inside AdultModeFeature's webViewPool
+            key(activeTab.id) {
+                val tabId = activeTab.id
+                AndroidView(
+                    modifier = if (activeTab.url.isBlank() || activeTab.lastError != null) {
+                        Modifier.size(0.dp)
+                    } else {
+                        Modifier.fillMaxSize()
+                    },
+                    factory = { ctx ->
+                        obtainOrCreateIsolatedTabWebView(
+                            context = ctx,
+                            tabId = tabId,
+                            initialUrl = activeTab.url,
+                            settings = settings,
+                            webViewPool = webViewPool,
+                            controller = controller,
+                            onDownloadRequested = { dlUrl, guessedName, referer ->
+                                pendingDownload = Triple(dlUrl, guessedName, referer)
+                            },
+                            onShowMessage = onShowMessage,
+                        ).also { wv ->
+                            if (controller.webLoadCommandTabId == tabId && controller.webLoadCommandUrl != null) {
+                                val cmdUrl = controller.webLoadCommandUrl.orEmpty()
+                                if (cmdUrl.isNotBlank()) {
+                                    wv.loadUrl(cmdUrl)
                                 } else {
-                                    onShowMessage("Blocked unsafe or non-HTTPS link.")
-                                    true
+                                    wv.loadUrl("about:blank")
                                 }
-                            }
-
-                            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                                if (!url.isNullOrBlank() && url != "about:blank") {
-                                    controller.onTabPageStarted(controller.activeTabId, url)
-                                    addressText = url
-                                }
-                            }
-
-                            override fun onPageFinished(view: WebView?, url: String?) {
-                                if (!url.isNullOrBlank() && url != "about:blank") {
-                                    controller.onTabPageFinished(
-                                        tabId = controller.activeTabId,
-                                        url = url,
-                                        title = view?.title.orEmpty(),
-                                        canBack = view?.canGoBack() == true,
-                                        canFwd = view?.canGoForward() == true,
-                                    )
-                                }
-                            }
-
-                            override fun onReceivedError(
-                                view: WebView?,
-                                request: WebResourceRequest?,
-                                error: WebResourceError?,
-                            ) {
-                                if (request?.isForMainFrame == true) {
-                                    controller.onTabError(
-                                        controller.activeTabId,
-                                        error?.description?.toString() ?: "Unable to load page.",
-                                    )
-                                }
-                            }
-
-                            override fun onReceivedSslError(
-                                view: WebView?,
-                                handler: SslErrorHandler?,
-                                error: SslError?,
-                            ) {
-                                handler?.cancel()
-                                controller.onTabError(controller.activeTabId, "Blocked insecure SSL certificate.")
-                                onShowMessage("Blocked connection with an invalid SSL certificate.")
-                            }
-
-                            override fun onRenderProcessGone(
-                                view: WebView?,
-                                detail: RenderProcessGoneDetail?,
-                            ): Boolean {
-                                controller.onTabError(controller.activeTabId, "Isolated browser renderer restarted safely.")
-                                onShowMessage("Browser tab restarted after a renderer crash.")
-                                return true
+                                controller.consumeWebLoadCommand(controller.webLoadCommandId)
                             }
                         }
-                        setDownloadListener(DownloadListener { url, _, contentDisposition, mimeType, _ ->
-                            val guessed = URLUtil.guessFileName(url, contentDisposition, mimeType)
-                            pendingDownload = url to guessed
-                        })
-                        webViewRef = this
-                        if (activeTab.url.isNotBlank()) {
-                            loadUrl(activeTab.url)
-                        }
-                    }
-                },
-                update = { wv ->
-                    webViewRef = wv
-                    controller.updateTabNavState(activeTab.id, wv.canGoBack(), wv.canGoForward())
-                },
-            )
+                    },
+                    update = { wv ->
+                        controller.updateTabNavState(tabId, wv.canGoBack(), wv.canGoForward())
+                    },
+                )
+            }
+
+            // Full error / SSL blocked page when a loaded URL fails
+            if (activeTab.url.isNotBlank() && activeTab.lastError != null) {
+                BrowserErrorState(
+                    url = activeTab.url,
+                    errorMessage = activeTab.lastError,
+                    onRetry = { controller.retryActiveTab() },
+                    onBackHome = { controller.navigateActiveTabHome() },
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
 
             // Adult Browser Home Dashboard (shown whenever tab URL is blank)
             if (activeTab.url.isBlank()) {
-                val enabledSites = controller.directory.filter { it.enabled }
                 LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .testTag("adult_browser_home_list"),
                     contentPadding = PaddingValues(16.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
+                    if (activeTab.lastError != null) {
+                        item {
+                            Card(
+                                colors = CardDefaults.cardColors(containerColor = AdultRoseContainer),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("adult_browser_error_banner"),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.ErrorOutline,
+                                        contentDescription = null,
+                                        tint = AdultRose,
+                                    )
+                                    Text(
+                                        text = activeTab.lastError,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    IconButton(onClick = { controller.clearActiveTabError() }) {
+                                        Icon(
+                                            Icons.Rounded.Close,
+                                            contentDescription = "Dismiss error",
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     item {
                         Card(
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
@@ -539,81 +596,212 @@ internal fun AdultBrowserHomeScreen(
                         }
                     }
 
+                    val enabledSites = controller.directory.filter { it.enabled }
+                    val filterCategories = listOf("All") + controller.categories
+                    val filteredShortcuts = enabledSites.filter { site ->
+                        val matchesCat = selectedShortcutCategory == "All" ||
+                            site.category.equals(selectedShortcutCategory, ignoreCase = true)
+                        val q = shortcutSearchQuery.trim()
+                        val matchesQuery = q.isEmpty() ||
+                            site.title.contains(q, ignoreCase = true) ||
+                            site.url.contains(q, ignoreCase = true) ||
+                            site.description.contains(q, ignoreCase = true) ||
+                            site.category.contains(q, ignoreCase = true)
+                        matchesCat && matchesQuery
+                    }
+
                     item {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.testTag("adult_websites_section"),
                         ) {
-                            Text(
-                                text = "Your Website Directory",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            androidx.compose.material3.TextButton(
-                                onClick = { controller.navigate(AdultModeRoute.DIRECTORY) },
-                            ) {
-                                Text("Manage")
-                            }
-                        }
-                        if (enabledSites.isEmpty()) {
-                            Card(
-                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-                                shape = RoundedCornerShape(16.dp),
+                            Row(
                                 modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Column(
-                                    modifier = Modifier.padding(20.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    Icon(Icons.Rounded.Public, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                                     Text(
-                                        text = "No websites added yet",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.SemiBold,
+                                        text = "Adult Websites",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
                                     )
-                                    Text(
-                                        text = "KazisTube does not preload unverified adult websites. Add your own official HTTPS sites in the Directory.",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        textAlign = TextAlign.Center,
+                                    AdultBadgePill(
+                                        label = "${filteredShortcuts.size}",
+                                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    )
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    TextButton(
+                                        onClick = { showAddShortcutDialog = true },
+                                        modifier = Modifier.testTag("adult_websites_add_button"),
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.Add,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Text(" Add")
+                                    }
+                                    TextButton(
+                                        onClick = { controller.navigate(AdultModeRoute.DIRECTORY) },
+                                        modifier = Modifier.testTag("adult_websites_manage_button"),
+                                    ) {
+                                        Text("Manage")
+                                    }
+                                }
+                            }
+                            Text(
+                                text = "Starter shortcuts use verified HTTPS education, wellness, media & community sites. Tap any card to open inside this isolated browser — or add your own HTTPS shortcuts privately.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            OutlinedTextField(
+                                value = shortcutSearchQuery,
+                                onValueChange = { shortcutSearchQuery = it },
+                                placeholder = { Text("Search website shortcuts…") },
+                                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                                trailingIcon = if (shortcutSearchQuery.isNotEmpty()) {
+                                    {
+                                        IconButton(
+                                            onClick = { shortcutSearchQuery = "" },
+                                            modifier = Modifier.testTag("adult_websites_search_clear"),
+                                        ) {
+                                            Icon(Icons.Rounded.Close, contentDescription = "Clear shortcut search")
+                                        }
+                                    }
+                                } else null,
+                                singleLine = true,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("adult_websites_search"),
+                            )
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                items(filterCategories) { cat ->
+                                    FilterChip(
+                                        selected = selectedShortcutCategory == cat,
+                                        onClick = { selectedShortcutCategory = cat },
+                                        label = { Text(cat) },
+                                        modifier = Modifier.testTag("adult_websites_cat_${cat.lowercase()}"),
                                     )
                                 }
                             }
                         }
                     }
 
-                    if (enabledSites.isNotEmpty()) {
-                        items(enabledSites, key = { it.id }) { site ->
+                    if (filteredShortcuts.isEmpty()) {
+                        item {
                             Card(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { controller.openUrlInActiveTab(site.url) },
                                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-                                shape = RoundedCornerShape(14.dp),
+                                shape = RoundedCornerShape(16.dp),
+                                modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(20.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    AdultSiteAvatar(site.title, site.url, site.logoUrl, size = 44.dp)
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(site.title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        Text(
-                                            site.description.ifBlank { site.url },
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
+                                    Icon(Icons.Rounded.Public, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                    Text(
+                                        text = if (enabledSites.isEmpty()) "No website shortcuts yet" else "No matching shortcuts",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = if (enabledSites.isEmpty()) {
+                                            "Add your own official HTTPS sites or restore starter shortcuts."
+                                        } else {
+                                            "Try clearing your search or choosing another category."
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        if (enabledSites.isEmpty()) {
+                                            OutlinedButton(onClick = { controller.restoreDefaultShortcuts() }) {
+                                                Text("Restore Starters")
+                                            }
+                                        }
+                                        Button(onClick = { showAddShortcutDialog = true }) {
+                                            Text("Add Shortcut")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if (selectedShortcutCategory == "All" && shortcutSearchQuery.isBlank()) {
+                        val grouped = filteredShortcuts.groupBy { it.category }
+                        grouped.forEach { (categoryName, sitesInCategory) ->
+                            item(key = "cat_header_$categoryName") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 4.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = categoryName,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                    Text(
+                                        text = "${sitesInCategory.size}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            items(sitesInCategory.chunked(2), key = { row -> "row_${categoryName}_${row.joinToString("_") { it.id }}" }) { pair ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    pair.forEach { site ->
+                                        AdultWebsiteShortcutTile(
+                                            site = site,
+                                            modifier = Modifier.weight(1f),
+                                            onOpen = { controller.openUrlInActiveTab(site.url) },
+                                            onOpenNewTab = { controller.createNewTab(site.url) },
+                                            onEdit = { editingShortcut = site },
+                                            onRemove = { deleteShortcutCandidate = site },
                                         )
                                     }
-                                    AdultBadgePill(
-                                        label = site.category,
-                                        containerColor = MaterialTheme.colorScheme.primaryContainer,
-                                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    if (pair.size == 1) {
+                                        Spacer(modifier = Modifier.weight(1f))
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        items(filteredShortcuts.chunked(2), key = { row -> "flt_${row.joinToString("_") { it.id }}" }) { pair ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                pair.forEach { site ->
+                                    AdultWebsiteShortcutTile(
+                                        site = site,
+                                        modifier = Modifier.weight(1f),
+                                        onOpen = { controller.openUrlInActiveTab(site.url) },
+                                        onOpenNewTab = { controller.createNewTab(site.url) },
+                                        onEdit = { editingShortcut = site },
+                                        onRemove = { deleteShortcutCandidate = site },
                                     )
+                                }
+                                if (pair.size == 1) {
+                                    Spacer(modifier = Modifier.weight(1f))
                                 }
                             }
                         }
@@ -623,18 +811,416 @@ internal fun AdultBrowserHomeScreen(
         }
     }
 
-    pendingDownload?.let { (dlUrl, dlName) ->
+    if (showAddShortcutDialog || editingShortcut != null) {
+        DirectorySiteEditorDialog(
+            existing = editingShortcut,
+            categories = controller.categories,
+            onDismiss = {
+                showAddShortcutDialog = false
+                editingShortcut = null
+            },
+            onSave = { title, url, cat, desc, logoUrl, enabled ->
+                controller.saveDirectorySite(editingShortcut?.id, title, url, cat, desc, logoUrl, enabled)
+                    .onSuccess {
+                        showAddShortcutDialog = false
+                        editingShortcut = null
+                        onShowMessage("Website shortcut saved securely.")
+                    }
+                    .onFailure { onShowMessage(it.message ?: "Could not save shortcut.") }
+            },
+        )
+    }
+
+    deleteShortcutCandidate?.let { site ->
+        AdultConfirmDialog(
+            title = "Remove Shortcut?",
+            message = "Remove \"${site.title}\" from your Adult Websites shortcuts?",
+            confirmLabel = "Remove",
+            isDestructive = true,
+            onConfirm = {
+                deleteShortcutCandidate = null
+                controller.removeDirectorySite(site.id)
+            },
+            onDismiss = { deleteShortcutCandidate = null },
+        )
+    }
+
+    if (showDownloadUrlDialog) {
+        DirectIsolatedDownloadDialog(
+            defaultUrl = activeTab.url,
+            onDownload = { dlUrl, customName ->
+                showDownloadUrlDialog = false
+                controller.startIsolatedDownload(
+                    url = dlUrl,
+                    suggestedName = customName,
+                    referer = activeTab.url.takeIf { it.startsWith("https://") },
+                )
+            },
+            onDismiss = { showDownloadUrlDialog = false },
+        )
+    }
+
+    pendingDownload?.let { (dlUrl, dlName, referer) ->
         AdultConfirmDialog(
             title = "Download to Isolated Storage?",
             message = "Save \"$dlName\" privately inside Adult Mode's isolated folder (.nomedia — hidden from Gallery and normal Downloads)?",
             confirmLabel = "Download",
             onConfirm = {
                 pendingDownload = null
-                controller.startIsolatedDownload(dlUrl, dlName)
+                controller.startIsolatedDownload(dlUrl, dlName, referer)
             },
             onDismiss = { pendingDownload = null },
         )
     }
+}
+
+@Composable
+private fun AdultWebsiteShortcutTile(
+    site: AdultDirectorySite,
+    modifier: Modifier = Modifier,
+    onOpen: () -> Unit,
+    onOpenNewTab: () -> Unit,
+    onEdit: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    var menuOpen by remember { mutableStateOf(false) }
+    val hostLabel = remember(site.url) {
+        runCatching { URI(site.url).host.orEmpty().removePrefix("www.") }.getOrDefault(site.url)
+    }
+    Card(
+        modifier = modifier
+            .clickable(onClick = onOpen)
+            .testTag("adult_shortcut_card_${site.id}"),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+        shape = RoundedCornerShape(16.dp),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, top = 10.dp, end = 4.dp, bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                AdultSiteAvatar(site.title, site.url, site.logoUrl, size = 40.dp)
+                Box {
+                    IconButton(
+                        onClick = { menuOpen = true },
+                        modifier = Modifier.testTag("adult_shortcut_menu_${site.id}"),
+                    ) {
+                        Icon(
+                            Icons.Rounded.MoreVert,
+                            contentDescription = "Shortcut options for ${site.title}",
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = menuOpen,
+                        onDismissRequest = { menuOpen = false },
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Open") },
+                            leadingIcon = { Icon(Icons.Rounded.Language, contentDescription = null) },
+                            onClick = { menuOpen = false; onOpen() },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Open in New Tab") },
+                            leadingIcon = { Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null) },
+                            onClick = { menuOpen = false; onOpenNewTab() },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Edit Shortcut") },
+                            leadingIcon = { Icon(Icons.Rounded.Edit, contentDescription = null) },
+                            onClick = { menuOpen = false; onEdit() },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Remove") },
+                            leadingIcon = { Icon(Icons.Rounded.Delete, contentDescription = null, tint = AdultRose) },
+                            onClick = { menuOpen = false; onRemove() },
+                        )
+                    }
+                }
+            }
+            Column(
+                modifier = Modifier.padding(end = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = site.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = hostLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (site.description.isNotBlank()) {
+                    Text(
+                        text = site.description,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+private fun applyIsolatedWebViewSettings(webView: WebView, settings: AdultModeSettings) {
+    val multiProfile = AdultWebViewIsolation.isMultiProfileSupported()
+    webView.settings.apply {
+        javaScriptEnabled = settings.javaScriptEnabled
+        domStorageEnabled = multiProfile
+        databaseEnabled = false
+        cacheMode = if (multiProfile) WebSettings.LOAD_DEFAULT else WebSettings.LOAD_NO_CACHE
+        allowFileAccess = false
+        allowContentAccess = false
+        mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+        setSupportMultipleWindows(false)
+        userAgentString = AdultWebViewIsolation.ISOLATED_USER_AGENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            safeBrowsingEnabled = settings.safeBrowsingEnabled
+        }
+    }
+    val isolatedCookies = AdultWebViewIsolation.getIsolatedCookieManager()
+    if (isolatedCookies != null) {
+        isolatedCookies.setAcceptCookie(true)
+        isolatedCookies.setAcceptThirdPartyCookies(webView, !settings.blockThirdPartyCookies)
+    } else {
+        // Fallback mode: disable third-party cookies on this WebView instance without wiping normal cookies
+        runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(webView, false) }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+private fun obtainOrCreateIsolatedTabWebView(
+    context: Context,
+    tabId: String,
+    initialUrl: String,
+    settings: AdultModeSettings,
+    webViewPool: MutableMap<String, WebView>,
+    controller: AdultModeController,
+    onDownloadRequested: (url: String, fileName: String, referer: String?) -> Unit,
+    onShowMessage: (String) -> Unit,
+): WebView {
+    val existing = webViewPool[tabId]
+    if (existing != null) {
+        (existing.parent as? ViewGroup)?.removeView(existing)
+        applyIsolatedWebViewSettings(existing, settings)
+        return existing
+    }
+    val wv = WebView(context).apply {
+        layoutParams = ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+        )
+        AdultWebViewIsolation.attachIsolatedProfile(this)
+        applyIsolatedWebViewSettings(this, settings)
+        webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                controller.onTabProgress(tabId, newProgress)
+            }
+
+            override fun onReceivedTitle(view: WebView?, title: String?) {
+                if (!title.isNullOrBlank()) {
+                    controller.onTabTitleChanged(tabId, title)
+                }
+            }
+        }
+        webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: WebResourceRequest?,
+            ): Boolean {
+                val nextUrl = request?.url?.toString().orEmpty()
+                if (nextUrl == "about:blank") return false
+                return if (AdultIsolatedStore.isSafeDirectoryUrl(nextUrl)) {
+                    false
+                } else {
+                    onShowMessage("Blocked unsafe or non-HTTPS link.")
+                    true
+                }
+            }
+
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                if (!url.isNullOrBlank() && url != "about:blank") {
+                    controller.onTabPageStarted(tabId, url)
+                }
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                if (!url.isNullOrBlank() && url != "about:blank") {
+                    controller.onTabPageFinished(
+                        tabId = tabId,
+                        url = url,
+                        title = view?.title.orEmpty(),
+                        canBack = view?.canGoBack() == true,
+                        canFwd = view?.canGoForward() == true,
+                    )
+                }
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?,
+            ) {
+                if (request?.isForMainFrame == true) {
+                    controller.onTabError(
+                        tabId,
+                        error?.description?.toString() ?: "Unable to load page.",
+                    )
+                }
+            }
+
+            override fun onReceivedSslError(
+                view: WebView?,
+                handler: SslErrorHandler?,
+                error: SslError?,
+            ) {
+                // NEVER bypass SSL certificate validation
+                handler?.cancel()
+                controller.onTabError(tabId, "Blocked insecure SSL certificate. Connection cancelled for your safety.")
+                onShowMessage("Blocked connection with an invalid SSL certificate.")
+            }
+
+            override fun onRenderProcessGone(
+                view: WebView?,
+                detail: RenderProcessGoneDetail?,
+            ): Boolean {
+                webViewPool.remove(tabId)
+                controller.onTabError(tabId, "Isolated browser renderer stopped safely. Tap Retry to reload.")
+                onShowMessage("Browser tab renderer stopped safely.")
+                return true
+            }
+        }
+        setDownloadListener(DownloadListener { url, _, contentDisposition, mimeType, _ ->
+            val guessed = URLUtil.guessFileName(url, contentDisposition, mimeType)
+            val referer = this.url?.takeIf { it.startsWith("https://") }
+            onDownloadRequested(url, guessed, referer)
+        })
+        if (initialUrl.isNotBlank() && AdultIsolatedStore.isSafeDirectoryUrl(initialUrl)) {
+            loadUrl(initialUrl)
+        }
+    }
+    webViewPool[tabId] = wv
+    return wv
+}
+
+@Composable
+private fun BrowserErrorState(
+    url: String,
+    errorMessage: String,
+    onRetry: () -> Unit,
+    onBackHome: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(color = MaterialTheme.colorScheme.background, modifier = modifier) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(24.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Icon(
+                Icons.Rounded.ErrorOutline,
+                contentDescription = null,
+                tint = AdultRose,
+                modifier = Modifier.size(48.dp),
+            )
+            Spacer(Modifier.height(12.dp))
+            Text(
+                text = "Page Could Not Load",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = errorMessage,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = url,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+            )
+            Spacer(Modifier.height(20.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedButton(onClick = onBackHome) {
+                    Text("Back Home")
+                }
+                Button(onClick = onRetry) {
+                    Text("Retry")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DirectIsolatedDownloadDialog(
+    defaultUrl: String,
+    onDownload: (url: String, fileName: String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var urlInput by remember { mutableStateOf(defaultUrl) }
+    var nameInput by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Download HTTPS Link", fontWeight = FontWeight.SemiBold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "Saves directly into Adult Mode's isolated .nomedia folder. Only safe HTTPS links are accepted.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = urlInput,
+                    onValueChange = { urlInput = it },
+                    label = { Text("HTTPS file or media URL") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = nameInput,
+                    onValueChange = { nameInput = it },
+                    label = { Text("File name (optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onDownload(urlInput.trim(), nameInput.trim()) },
+                enabled = urlInput.isNotBlank(),
+            ) {
+                Text("Download")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
 }
 
 @Composable
@@ -712,13 +1298,14 @@ internal fun AdultTabsScreen(
                     .fillMaxSize()
                     .padding(padding),
             ) {
-                items(controller.tabs, key = { it.id }) { tab ->
+                itemsIndexed(controller.tabs, key = { _, tab -> tab.id }) { index, tab ->
                     val isActive = tab.id == controller.activeTabId
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(140.dp)
-                            .clickable { controller.switchTab(tab.id) },
+                            .clickable { controller.switchTab(tab.id) }
+                            .testTag("adult_tab_card_$index"),
                         shape = RoundedCornerShape(16.dp),
                         border = if (isActive) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
@@ -744,6 +1331,7 @@ internal fun AdultTabsScreen(
                                 )
                                 IconButton(
                                     onClick = { controller.closeTab(tab.id) },
+                                    modifier = Modifier.testTag("adult_tab_close_$index"),
                                 ) {
                                     Icon(Icons.Rounded.Close, contentDescription = "Close tab", modifier = Modifier.size(18.dp))
                                 }
@@ -781,8 +1369,7 @@ internal fun AdultTabsScreen(
             isDestructive = true,
             onConfirm = {
                 confirmCloseAll = false
-                val ids = controller.tabs.map { it.id }
-                ids.forEach { controller.closeTab(it) }
+                controller.closeAllTabs()
             },
             onDismiss = { confirmCloseAll = false },
         )

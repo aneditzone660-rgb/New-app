@@ -20,7 +20,9 @@ import com.kazistube.adultmode.data.AdultModeSettings
 import com.kazistube.adultmode.data.AdultProfileSummary
 import com.kazistube.adultmode.data.AdultSecurityEvent
 import com.kazistube.adultmode.security.AdultModeSecurityManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.io.OutputStream
 
@@ -34,6 +36,8 @@ internal class AdultModeController(
     val isolatedStore: AdultIsolatedStore,
     private val scope: CoroutineScope,
     private val onShowMessage: (String) -> Unit,
+    var onTabClosed: ((String) -> Unit)? = null,
+    var onAllTabsCleared: (() -> Unit)? = null,
 ) {
     var currentRoute by mutableStateOf(resolveInitialRoute(false))
         private set
@@ -72,8 +76,12 @@ internal class AdultModeController(
     )
         private set
 
-    // Signal counter to force reload of the active WebView when navigating to a URL
+    private val downloadJobs = mutableMapOf<String, Job>()
+
+    // Signal counter targeting a specific tab when forcing navigation (e.g. URL bar, bookmark, home)
     var webLoadCommandId by mutableIntStateOf(0)
+        private set
+    var webLoadCommandTabId by mutableStateOf<String?>(null)
         private set
     var webLoadCommandUrl by mutableStateOf<String?>(null)
         private set
@@ -147,6 +155,7 @@ internal class AdultModeController(
             clearSensitiveMemory()
             return
         }
+        isolatedStore.seedDefaultShortcutsIfNeeded()
         directory = isolatedStore.getDirectorySites()
         categories = isolatedStore.getCategories()
         bookmarks = isolatedStore.getBookmarks()
@@ -160,6 +169,8 @@ internal class AdultModeController(
     }
 
     fun clearSensitiveMemory() {
+        downloadJobs.values.forEach { it.cancel() }
+        downloadJobs.clear()
         directory = emptyList()
         bookmarks = emptyList()
         history = emptyList()
@@ -167,7 +178,9 @@ internal class AdultModeController(
         activeDownloads.clear()
         profile = null
         storageBytes = 0L
+        webLoadCommandTabId = null
         webLoadCommandUrl = null
+        onAllTabsCleared?.invoke()
         tabs.clear()
         val fresh = AdultBrowserTab()
         tabs.add(fresh)
@@ -177,11 +190,19 @@ internal class AdultModeController(
     // ---- Browser Tab Operations ----
     fun createNewTab(initialUrl: String = "") {
         security.touchSessionActivity()
-        val tab = AdultBrowserTab(url = initialUrl, title = if (initialUrl.isBlank()) "New Tab" else initialUrl)
+        val cleanUrl = if (initialUrl.isNotBlank() && AdultIsolatedStore.isSafeDirectoryUrl(initialUrl)) {
+            initialUrl
+        } else {
+            ""
+        }
+        val tab = AdultBrowserTab(url = cleanUrl, title = if (cleanUrl.isBlank()) "New Tab" else cleanUrl)
         tabs.add(tab)
         activeTabId = tab.id
-        if (initialUrl.isNotBlank()) {
-            triggerWebLoad(initialUrl)
+        if (cleanUrl.isNotBlank()) {
+            triggerWebLoad(tab.id, cleanUrl)
+        } else {
+            webLoadCommandTabId = null
+            webLoadCommandUrl = null
         }
         navigate(AdultModeRoute.BROWSER_HOME, clearStack = true)
     }
@@ -190,6 +211,8 @@ internal class AdultModeController(
         if (tabs.any { it.id == tabId }) {
             security.touchSessionActivity()
             activeTabId = tabId
+            webLoadCommandTabId = null
+            webLoadCommandUrl = null
             navigate(AdultModeRoute.BROWSER_HOME, clearStack = true)
         }
     }
@@ -197,42 +220,100 @@ internal class AdultModeController(
     fun closeTab(tabId: String) {
         val idx = tabs.indexOfFirst { it.id == tabId }
         if (idx == -1) return
+        onTabClosed?.invoke(tabId)
         if (tabs.size == 1) {
             val fresh = AdultBrowserTab()
             tabs[0] = fresh
             activeTabId = fresh.id
+            webLoadCommandTabId = null
             webLoadCommandUrl = null
             return
         }
         tabs.removeAt(idx)
         if (activeTabId == tabId) {
             activeTabId = tabs[idx.coerceAtMost(tabs.lastIndex)].id
+            webLoadCommandTabId = null
+            webLoadCommandUrl = null
         }
+    }
+
+    fun closeAllTabs() {
+        security.touchSessionActivity()
+        val existingIds = tabs.map { it.id }
+        existingIds.forEach { onTabClosed?.invoke(it) }
+        onAllTabsCleared?.invoke()
+        tabs.clear()
+        val fresh = AdultBrowserTab()
+        tabs.add(fresh)
+        activeTabId = fresh.id
+        webLoadCommandTabId = null
+        webLoadCommandUrl = null
     }
 
     fun openUrlInActiveTab(rawInput: String) {
         security.touchSessionActivity()
-        val resolved = isolatedStore.resolveInputToSafeHttpsUrl(rawInput, settings.searchEngineBaseUrl)
-        if (resolved == null) {
-            onShowMessage("Only safe public HTTPS URLs or search queries are allowed.")
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) {
+            onShowMessage("Enter an HTTPS URL or search query.")
             return
         }
-        updateActiveTab { it.copy(url = resolved, lastError = null, isLoading = true, progress = 10) }
-        triggerWebLoad(resolved)
+        val resolved = isolatedStore.resolveInputToSafeHttpsUrl(trimmed, settings.searchEngineBaseUrl)
+        if (resolved == null) {
+            val msg = when {
+                trimmed.startsWith("http://", ignoreCase = true) ->
+                    "Insecure HTTP links are blocked. Please use https://."
+                AdultIsolatedStore.isBlockedUnsafeHost(trimmed) ->
+                    "Blocked by Adult Mode safety filters."
+                trimmed.contains("localhost", ignoreCase = true) ||
+                    trimmed.contains(".local", ignoreCase = true) ||
+                    trimmed.contains(".internal", ignoreCase = true) ->
+                    "Local and private network addresses are blocked."
+                else -> "Only safe public HTTPS URLs or search queries are allowed."
+            }
+            onShowMessage(msg)
+            updateActiveTab { it.copy(lastError = msg, isLoading = false) }
+            return
+        }
+        val targetTabId = activeTabId
+        updateTab(targetTabId) { it.copy(url = resolved, lastError = null, isLoading = true, progress = 10) }
+        triggerWebLoad(targetTabId, resolved)
         if (currentRoute != AdultModeRoute.BROWSER_HOME) {
             backStack.clear()
             currentRoute = AdultModeRoute.BROWSER_HOME
         }
     }
 
-    fun navigateActiveTabHome() {
-        security.touchSessionActivity()
-        updateActiveTab { it.copy(url = "", title = "New Tab", isLoading = false, progress = 0, lastError = null) }
-        webLoadCommandUrl = ""
-        webLoadCommandId++
+    fun retryActiveTab() {
+        val tab = activeTab
+        if (tab.url.isNotBlank()) {
+            security.touchSessionActivity()
+            updateTab(tab.id) { it.copy(lastError = null, isLoading = true, progress = 10) }
+            triggerWebLoad(tab.id, tab.url)
+        }
     }
 
-    private fun triggerWebLoad(url: String) {
+    fun clearActiveTabError() {
+        updateActiveTab { it.copy(lastError = null) }
+    }
+
+    fun navigateActiveTabHome() {
+        security.touchSessionActivity()
+        val targetTabId = activeTabId
+        updateTab(targetTabId) {
+            it.copy(url = "", title = "New Tab", isLoading = false, progress = 0, lastError = null)
+        }
+        triggerWebLoad(targetTabId, "")
+    }
+
+    fun consumeWebLoadCommand(commandId: Int) {
+        if (webLoadCommandId == commandId) {
+            webLoadCommandTabId = null
+            webLoadCommandUrl = null
+        }
+    }
+
+    private fun triggerWebLoad(tabId: String, url: String) {
+        webLoadCommandTabId = tabId
         webLoadCommandUrl = url
         webLoadCommandId++
     }
@@ -245,25 +326,33 @@ internal class AdultModeController(
         updateTab(tabId) { it.copy(progress = progress, isLoading = progress < 100) }
     }
 
+    fun onTabTitleChanged(tabId: String, title: String) {
+        val clean = title.trim()
+        if (clean.isBlank() || clean.equals("about:blank", ignoreCase = true)) return
+        updateTab(tabId) { it.copy(title = clean) }
+    }
+
     fun onTabPageFinished(tabId: String, url: String, title: String, canBack: Boolean, canFwd: Boolean) {
+        val existingError = tabs.firstOrNull { it.id == tabId }?.lastError
         updateTab(tabId) {
             it.copy(
                 url = url,
-                title = title.ifBlank { url },
+                title = title.ifBlank { it.title.ifBlank { url } },
                 isLoading = false,
                 progress = 100,
                 canGoBack = canBack,
                 canGoForward = canFwd,
+                lastError = existingError,
             )
         }
-        if (url.isNotBlank() && security.isSessionValid()) {
-            isolatedStore.recordHistory(title, url)
+        if (url.isNotBlank() && security.isSessionValid() && AdultIsolatedStore.isSafeDirectoryUrl(url)) {
+            isolatedStore.recordHistory(title.ifBlank { url }, url)
             history = isolatedStore.getHistory()
         }
     }
 
     fun onTabError(tabId: String, description: String) {
-        updateTab(tabId) { it.copy(isLoading = false, lastError = description) }
+        updateTab(tabId) { it.copy(isLoading = false, progress = 0, lastError = description) }
     }
 
     fun updateTabNavState(tabId: String, canBack: Boolean, canFwd: Boolean) {
@@ -366,6 +455,19 @@ internal class AdultModeController(
             .onFailure { onShowMessage(it.message ?: "Unable to remove website.") }
     }
 
+    fun restoreDefaultShortcuts() {
+        isolatedStore.restoreDefaultShortcuts()
+            .onSuccess { added ->
+                directory = isolatedStore.getDirectorySites()
+                storageBytes = isolatedStore.getIsolatedStorageBytes()
+                onShowMessage(
+                    if (added > 0) "Restored $added starter website shortcut(s)."
+                    else "All starter shortcuts are already present."
+                )
+            }
+            .onFailure { onShowMessage(it.message ?: "Unable to restore starter shortcuts.") }
+    }
+
     fun updateSettings(transform: (AdultModeSettings) -> AdultModeSettings) {
         val next = transform(settings)
         isolatedStore.saveSettings(next)
@@ -399,9 +501,13 @@ internal class AdultModeController(
     }
 
     // ---- Isolated Downloads ----
-    fun startIsolatedDownload(url: String, suggestedName: String) {
+    fun startIsolatedDownload(url: String, suggestedName: String, referer: String? = null) {
         if (!security.isSessionValid()) {
             onShowMessage("Session locked. Unlock Adult Mode to download.")
+            return
+        }
+        if (!AdultIsolatedStore.isSafeDirectoryUrl(url)) {
+            onShowMessage("Only safe public HTTPS download URLs are allowed.")
             return
         }
         val cleanName = suggestedName.ifBlank {
@@ -410,11 +516,12 @@ internal class AdultModeController(
         val task = AdultActiveDownload(fileName = cleanName, url = url)
         activeDownloads.add(0, task)
         onShowMessage("Downloading into isolated storage…")
-        scope.launch {
+        val job = scope.launch {
             val result = AdultWebViewIsolation.downloadToIsolatedStorage(
                 url = url,
                 suggestedFileName = cleanName,
                 isolatedStore = isolatedStore,
+                referer = referer,
                 onProgress = { pct ->
                     val idx = activeDownloads.indexOfFirst { it.id == task.id }
                     if (idx >= 0) {
@@ -422,6 +529,7 @@ internal class AdultModeController(
                     }
                 },
             )
+            downloadJobs.remove(task.id)
             val idx = activeDownloads.indexOfFirst { it.id == task.id }
             result.onSuccess { file ->
                 if (idx >= 0) {
@@ -435,6 +543,16 @@ internal class AdultModeController(
                 storageBytes = isolatedStore.getIsolatedStorageBytes()
                 onShowMessage("Downloaded ${file.name} to isolated storage.")
             }.onFailure { err ->
+                if (err is CancellationException) {
+                    if (idx >= 0) {
+                        activeDownloads[idx] = activeDownloads[idx].copy(
+                            status = "Cancelled",
+                            isFinished = true,
+                            error = "Download cancelled by user.",
+                        )
+                    }
+                    return@onFailure
+                }
                 if (idx >= 0) {
                     activeDownloads[idx] = activeDownloads[idx].copy(
                         status = "Failed",
@@ -445,9 +563,23 @@ internal class AdultModeController(
                 onShowMessage(err.message ?: "Isolated download failed.")
             }
         }
+        downloadJobs[task.id] = job
+    }
+
+    fun cancelActiveDownload(id: String) {
+        downloadJobs.remove(id)?.cancel()
+        val idx = activeDownloads.indexOfFirst { it.id == id }
+        if (idx >= 0 && !activeDownloads[idx].isFinished) {
+            activeDownloads[idx] = activeDownloads[idx].copy(
+                status = "Cancelled",
+                isFinished = true,
+                error = "Download cancelled by user.",
+            )
+        }
     }
 
     fun dismissActiveDownload(id: String) {
+        downloadJobs.remove(id)?.cancel()
         activeDownloads.removeAll { it.id == id }
     }
 

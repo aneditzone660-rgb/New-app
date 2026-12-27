@@ -2,12 +2,17 @@ package com.kazistube.adultmode
 
 import android.content.Context
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
 import com.kazistube.adultmode.data.AdultEligibilityResult
@@ -229,5 +234,141 @@ class AdultModeUiTest {
         assertTrue(!mgr.isTestModeSessionActive())
         assertTrue(composeRule.onAllNodesWithText("TEST MODE", substring = true).fetchSemanticsNodes().isEmpty())
         composeRule.onNodeWithText("Separate, Encrypted Private Space").assertIsDisplayed()
+    }
+
+    @Test
+    fun adultBrowser_controlsHttpBlockAndMultiTabWorkflow() {
+        val mgr = AdultModeSecurityManager(
+            context = context,
+            ageProvider = FailClosedAgeAssuranceProvider,
+            clock = { fakeNowMs },
+            allowTestMode = true,
+        )
+        val store = AdultIsolatedStore(mgr)
+
+        composeRule.setContent {
+            AdultModeFeature(
+                security = mgr,
+                isolatedStore = store,
+                isUnlocked = false,
+                autoEnterTestMode = true,
+                onAuthenticated = {},
+                onLockAndClose = {},
+                onShowMessage = {},
+            )
+        }
+        composeRule.waitForIdle()
+
+        // All essential browser controls are rendered and interactive
+        composeRule.onNodeWithTag("adult_browser_home_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("adult_browser_url_input").assertIsDisplayed()
+        composeRule.onNodeWithTag("adult_browser_go_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("adult_browser_tabs_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("adult_browser_menu_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("adult_browser_back_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("adult_browser_forward_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("adult_browser_reload_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("adult_browser_bookmark_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("adult_browser_lock_button").assertIsDisplayed()
+
+        // Entering insecure HTTP URL shows visible error banner instead of failing silently
+        composeRule.onNodeWithTag("adult_browser_url_input").performTextInput("http://example.org")
+        composeRule.onNodeWithTag("adult_browser_go_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("adult_browser_error_banner").assertIsDisplayed()
+        composeRule.onNodeWithText("Insecure HTTP links are blocked", substring = true).assertIsDisplayed()
+
+        // Multi-tab workflow: open Tabs, add new tab, verify tab count becomes 2
+        composeRule.onNodeWithTag("adult_browser_tabs_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("adult_new_tab_fab").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("2").assertIsDisplayed()
+
+        // Return to Tabs, close second tab, verify tab count returns to 1
+        composeRule.onNodeWithTag("adult_browser_tabs_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("adult_tab_close_1").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("1 open tab(s)").assertIsDisplayed()
+    }
+
+    @Test
+    fun adultWebsitesSection_shortcutsSearchCategoryAddAndInBrowserNavigation() {
+        val mgr = AdultModeSecurityManager(
+            context = context,
+            ageProvider = FailClosedAgeAssuranceProvider,
+            clock = { fakeNowMs },
+            allowTestMode = true,
+        )
+        val store = AdultIsolatedStore(mgr)
+
+        composeRule.setContent {
+            AdultModeFeature(
+                security = mgr,
+                isolatedStore = store,
+                isUnlocked = false,
+                autoEnterTestMode = true,
+                onAuthenticated = {},
+                onLockAndClose = {},
+                onShowMessage = {},
+            )
+        }
+        composeRule.waitForIdle()
+
+        // Never auto-opens any website on entering Adult Mode
+        composeRule.onNodeWithTag("adult_browser_home_list")
+            .performScrollToNode(hasTestTag("adult_websites_section"))
+        composeRule.onNodeWithTag("adult_websites_section").assertIsDisplayed()
+        composeRule.onNodeWithText("Adult Websites").assertIsDisplayed()
+
+        // Search filters shortcuts accurately
+        composeRule.onNodeWithTag("adult_browser_home_list")
+            .performScrollToNode(hasTestTag("adult_websites_search"))
+        composeRule.onNodeWithTag("adult_websites_search").performTextInput("archive")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("adult_browser_home_list")
+            .performScrollToNode(hasText("Internet Archive"))
+        composeRule.onNodeWithText("Internet Archive").assertIsDisplayed()
+        assertTrue(composeRule.onAllNodesWithText("Wikipedia").fetchSemanticsNodes().isEmpty())
+        composeRule.onNodeWithTag("adult_browser_home_list")
+            .performScrollToNode(hasTestTag("adult_websites_search_clear"))
+        composeRule.onNodeWithTag("adult_websites_search_clear").performClick()
+        composeRule.waitForIdle()
+
+        // Category chip filters shortcuts accurately
+        composeRule.onNodeWithTag("adult_websites_cat_education").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("adult_browser_home_list")
+            .performScrollToNode(hasText("Planned Parenthood"))
+        composeRule.onNodeWithText("Planned Parenthood").assertIsDisplayed()
+        composeRule.onNodeWithTag("adult_browser_home_list")
+            .performScrollToNode(hasTestTag("adult_websites_cat_all"))
+        composeRule.onNodeWithTag("adult_websites_cat_all").performClick()
+        composeRule.waitForIdle()
+
+        // Add custom HTTPS shortcut right from the homepage section
+        composeRule.onNodeWithTag("adult_browser_home_list")
+            .performScrollToNode(hasTestTag("adult_websites_add_button"))
+        composeRule.onNodeWithTag("adult_websites_add_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("adult_site_editor_title").performTextInput("Example Guide")
+        composeRule.onNodeWithTag("adult_site_editor_url").performTextInput("https://example.org")
+        composeRule.onNodeWithTag("adult_site_editor_save").performClick()
+        composeRule.waitForIdle()
+
+        // Search the newly added shortcut and tap to open inside the Adult Browser WebView
+        composeRule.onNodeWithTag("adult_browser_home_list")
+            .performScrollToNode(hasTestTag("adult_websites_search"))
+        composeRule.onNodeWithTag("adult_websites_search").performTextInput("Example Guide")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("adult_browser_home_list")
+            .performScrollToNode(hasText("example.org") and hasClickAction())
+        composeRule.onNode(hasText("example.org") and hasClickAction()).performClick()
+        composeRule.waitForIdle()
+
+        // Home section disappears and browser URL input shows the navigated HTTPS URL
+        assertTrue(composeRule.onAllNodesWithText("Adult Websites").fetchSemanticsNodes().isEmpty())
+        composeRule.onNodeWithTag("adult_browser_url_input").assertTextContains("https://example.org")
     }
 }
