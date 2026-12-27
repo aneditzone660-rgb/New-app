@@ -503,4 +503,93 @@ class AdultModeModuleTest {
         assertEquals(tabsBefore + 1, controller.tabs.size)
         assertEquals("https://example.org", controller.activeTab.url)
     }
+
+    @Test
+    fun directoryFavorites_persistAcrossReads_surviveEdits_andRejectWhenLocked() = kotlinx.coroutines.runBlocking {
+        val mgr = AdultModeSecurityManager(context, verifiedProvider) { fakeNowMs }
+        mgr.registerProfileAndPin(
+            AdultRegistrationDraft("Owner", "1990-01-01", "839204", "839204", confirmAdult18Plus = true)
+        ).getOrThrow()
+        val store = AdultIsolatedStore(mgr)
+
+        val site = store.addDirectorySite(
+            title = "Docs",
+            rawUrl = "https://example.org",
+            category = "Education",
+        ).getOrThrow()
+        assertFalse(site.isFavorite)
+
+        // Toggle on and confirm persistence on fresh read
+        assertTrue(store.toggleDirectorySiteFavorite(site.id).getOrThrow())
+        assertTrue(store.getDirectorySites().first { it.id == site.id }.isFavorite)
+
+        // Updating title/url preserves isFavorite flag
+        val updated = store.updateDirectorySite(
+            id = site.id,
+            title = "Docs Updated",
+            rawUrl = "https://docs.example.org",
+            category = "General",
+            description = "Updated note",
+            logoUrl = "",
+            enabled = true,
+        ).getOrThrow()
+        assertTrue(updated.isFavorite)
+        assertTrue(store.getDirectorySites().first { it.id == site.id }.isFavorite)
+
+        // Toggle off works through controller
+        val controller = com.kazistube.adultmode.ui.AdultModeController(
+            security = mgr,
+            isolatedStore = store,
+            scope = this,
+            onShowMessage = {},
+        )
+        controller.syncWithUnlockState(true)
+        assertTrue(controller.directory.first { it.id == site.id }.isFavorite)
+        controller.toggleSiteFavorite(site.id)
+        assertFalse(controller.directory.first { it.id == site.id }.isFavorite)
+        assertFalse(store.getDirectorySites().first { it.id == site.id }.isFavorite)
+
+        // Default availability status is strictly Unchecked (never falsely claims working)
+        assertEquals(
+            com.kazistube.adultmode.data.AdultSiteAvailability.Unchecked,
+            controller.getSiteAvailability(site.id),
+        )
+
+        // Locking session prevents favorite mutations and resets in-memory availability state
+        mgr.lockSession("TEST")
+        assertTrue(store.toggleDirectorySiteFavorite(site.id).isFailure)
+        controller.clearSensitiveMemory()
+        assertEquals(
+            com.kazistube.adultmode.data.AdultSiteAvailability.Unchecked,
+            controller.getSiteAvailability(site.id),
+        )
+    }
+
+    @Test
+    fun websiteAvailability_classifiesCodesHonestly_andBlocksUnsafeUrlsWithoutNetwork() = kotlinx.coroutines.runBlocking {
+        assertEquals(
+            com.kazistube.adultmode.data.AdultSiteAvailability.Reachable(200),
+            AdultWebViewIsolation.classifyAvailabilityCode(200),
+        )
+        assertEquals(
+            com.kazistube.adultmode.data.AdultSiteAvailability.Reachable(301),
+            AdultWebViewIsolation.classifyAvailabilityCode(301),
+        )
+        assertTrue(AdultWebViewIsolation.classifyAvailabilityCode(401) is com.kazistube.adultmode.data.AdultSiteAvailability.Restricted)
+        assertTrue(AdultWebViewIsolation.classifyAvailabilityCode(403) is com.kazistube.adultmode.data.AdultSiteAvailability.Restricted)
+        assertTrue(AdultWebViewIsolation.classifyAvailabilityCode(429) is com.kazistube.adultmode.data.AdultSiteAvailability.Restricted)
+        assertTrue(AdultWebViewIsolation.classifyAvailabilityCode(451) is com.kazistube.adultmode.data.AdultSiteAvailability.Restricted)
+        assertTrue(AdultWebViewIsolation.classifyAvailabilityCode(404) is com.kazistube.adultmode.data.AdultSiteAvailability.Unavailable)
+        assertTrue(AdultWebViewIsolation.classifyAvailabilityCode(410) is com.kazistube.adultmode.data.AdultSiteAvailability.Unavailable)
+        assertTrue(AdultWebViewIsolation.classifyAvailabilityCode(503) is com.kazistube.adultmode.data.AdultSiteAvailability.Unavailable)
+
+        // Unsafe URLs are rejected immediately without opening a socket
+        val httpRes = AdultWebViewIsolation.checkWebsiteAvailability("http://example.org")
+        assertTrue(httpRes is com.kazistube.adultmode.data.AdultSiteAvailability.Unavailable)
+        val localRes = AdultWebViewIsolation.checkWebsiteAvailability("https://localhost")
+        assertTrue(localRes is com.kazistube.adultmode.data.AdultSiteAvailability.Unavailable)
+        val blockedHostRes = AdultWebViewIsolation.checkWebsiteAvailability("https://malware.example.org")
+        assertTrue(blockedHostRes is com.kazistube.adultmode.data.AdultSiteAvailability.Unavailable)
+    }
 }
+

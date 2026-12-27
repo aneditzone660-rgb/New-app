@@ -31,8 +31,17 @@ data class AdultDirectorySite(
     val description: String = "",
     val category: String = "General",
     val enabled: Boolean = true,
+    val isFavorite: Boolean = false,
     val addedAtMs: Long = System.currentTimeMillis(),
 )
+
+sealed class AdultSiteAvailability {
+    data object Unchecked : AdultSiteAvailability()
+    data object Checking : AdultSiteAvailability()
+    data class Reachable(val httpCode: Int) : AdultSiteAvailability()
+    data class Restricted(val httpCode: Int, val reason: String) : AdultSiteAvailability()
+    data class Unavailable(val reason: String) : AdultSiteAvailability()
+}
 
 data class AdultBookmarkEntry(
     val id: String = UUID.randomUUID().toString(),

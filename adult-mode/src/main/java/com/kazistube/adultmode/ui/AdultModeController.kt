@@ -4,6 +4,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.kazistube.adultmode.browser.AdultWebViewIsolation
@@ -19,11 +20,14 @@ import com.kazistube.adultmode.data.AdultModeRoute
 import com.kazistube.adultmode.data.AdultModeSettings
 import com.kazistube.adultmode.data.AdultProfileSummary
 import com.kazistube.adultmode.data.AdultSecurityEvent
+import com.kazistube.adultmode.data.AdultSiteAvailability
 import com.kazistube.adultmode.security.AdultModeSecurityManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.io.OutputStream
 
 /**
@@ -77,6 +81,11 @@ internal class AdultModeController(
         private set
 
     private val downloadJobs = mutableMapOf<String, Job>()
+    private val availabilityJobs = mutableMapOf<String, Job>()
+    private val availabilitySemaphore = Semaphore(4)
+    val siteAvailability = mutableStateMapOf<String, AdultSiteAvailability>()
+    var isVerifyingAllSites by mutableStateOf(false)
+        private set
 
     // Signal counter targeting a specific tab when forcing navigation (e.g. URL bar, bookmark, home)
     var webLoadCommandId by mutableIntStateOf(0)
@@ -171,6 +180,10 @@ internal class AdultModeController(
     fun clearSensitiveMemory() {
         downloadJobs.values.forEach { it.cancel() }
         downloadJobs.clear()
+        availabilityJobs.values.forEach { it.cancel() }
+        availabilityJobs.clear()
+        siteAvailability.clear()
+        isVerifyingAllSites = false
         directory = emptyList()
         bookmarks = emptyList()
         history = emptyList()
@@ -446,7 +459,60 @@ internal class AdultModeController(
             .onFailure { onShowMessage(it.message ?: "Unable to update website status.") }
     }
 
+    fun toggleSiteFavorite(id: String) {
+        isolatedStore.toggleDirectorySiteFavorite(id)
+            .onSuccess { isFav ->
+                directory = isolatedStore.getDirectorySites()
+                onShowMessage(if (isFav) "Added to favorites." else "Removed from favorites.")
+            }
+            .onFailure { onShowMessage(it.message ?: "Unable to update favorite.") }
+    }
+
+    fun getSiteAvailability(siteId: String): AdultSiteAvailability {
+        return siteAvailability[siteId] ?: AdultSiteAvailability.Unchecked
+    }
+
+    fun verifySiteAvailability(site: AdultDirectorySite) {
+        if (!security.isSessionValid()) {
+            onShowMessage("Session locked. Unlock Adult Mode to verify websites.")
+            return
+        }
+        availabilityJobs.remove(site.id)?.cancel()
+        siteAvailability[site.id] = AdultSiteAvailability.Checking
+        val job = scope.launch {
+            val status = availabilitySemaphore.withPermit {
+                AdultWebViewIsolation.checkWebsiteAvailability(site.url)
+            }
+            siteAvailability[site.id] = status
+            availabilityJobs.remove(site.id)
+        }
+        availabilityJobs[site.id] = job
+    }
+
+    fun verifyAllSitesAvailability() {
+        if (!security.isSessionValid()) {
+            onShowMessage("Session locked. Unlock Adult Mode to verify websites.")
+            return
+        }
+        val targets = directory.filter { it.enabled }
+        if (targets.isEmpty()) {
+            onShowMessage("No shortcuts to verify.")
+            return
+        }
+        isVerifyingAllSites = true
+        targets.forEach { verifySiteAvailability(it) }
+        scope.launch {
+            availabilityJobs.values.toList().forEach { it.join() }
+            isVerifyingAllSites = false
+            val onlineCount = targets.count { siteAvailability[it.id] is AdultSiteAvailability.Reachable }
+            val restrictedCount = targets.count { siteAvailability[it.id] is AdultSiteAvailability.Restricted }
+            onShowMessage("Verified ${targets.size} site(s): $onlineCount online, $restrictedCount restricted.")
+        }
+    }
+
     fun removeDirectorySite(id: String) {
+        availabilityJobs.remove(id)?.cancel()
+        siteAvailability.remove(id)
         isolatedStore.removeDirectorySite(id)
             .onSuccess {
                 directory = isolatedStore.getDirectorySites()

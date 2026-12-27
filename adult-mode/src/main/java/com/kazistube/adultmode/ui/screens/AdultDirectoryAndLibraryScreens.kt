@@ -35,6 +35,9 @@ import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.StarBorder
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -64,6 +67,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.kazistube.adultmode.data.AdultDirectorySite
 import com.kazistube.adultmode.data.AdultIsolatedStore
+import com.kazistube.adultmode.ui.AdultAmber
 import com.kazistube.adultmode.ui.AdultEmerald
 import com.kazistube.adultmode.ui.AdultEmeraldContainer
 import com.kazistube.adultmode.ui.AdultModeController
@@ -91,12 +95,16 @@ internal fun AdultDirectoryScreen(
     var deleteCandidate by remember { mutableStateOf<AdultDirectorySite?>(null) }
 
     val ownerMode = controller.settings.ownerManagementMode
-    val filterCategories = listOf("All") + controller.categories
+    val filterCategories = listOf("All", "Favorites") + controller.categories
 
     val filteredSites = remember(controller.directory, searchQuery, selectedCategory, ownerMode) {
         controller.directory.filter { site ->
             val visible = ownerMode || site.enabled
-            val matchesCat = selectedCategory == "All" || site.category.equals(selectedCategory, ignoreCase = true)
+            val matchesCat = when (selectedCategory) {
+                "All" -> true
+                "Favorites" -> site.isFavorite
+                else -> site.category.equals(selectedCategory, ignoreCase = true)
+            }
             val q = searchQuery.trim()
             val matchesQuery = q.isEmpty() ||
                 site.title.contains(q, ignoreCase = true) ||
@@ -114,6 +122,13 @@ internal fun AdultDirectoryScreen(
                 subtitle = if (ownerMode) "Owner Management Active" else "${filteredSites.size} shortcut(s)",
                 onBack = onBack,
                 actions = {
+                    IconButton(
+                        onClick = { controller.verifyAllSitesAvailability() },
+                        enabled = !controller.isVerifyingAllSites,
+                        modifier = Modifier.testTag("adult_directory_verify_all"),
+                    ) {
+                        Icon(Icons.Rounded.VerifiedUser, contentDescription = "Verify all website availability")
+                    }
                     IconButton(
                         onClick = { controller.restoreDefaultShortcuts() },
                         modifier = Modifier.testTag("adult_directory_restore_defaults"),
@@ -189,6 +204,9 @@ internal fun AdultDirectoryScreen(
                     FilterChip(
                         selected = selectedCategory == cat,
                         onClick = { selectedCategory = cat },
+                        leadingIcon = if (cat == "Favorites") {
+                            { Icon(Icons.Rounded.Star, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                        } else null,
                         label = { Text(cat) },
                     )
                 }
@@ -252,44 +270,58 @@ internal fun AdultDirectoryScreen(
                                 }
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    AdultBadgePill(
+                                        label = site.category,
+                                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    )
+                                    SiteAvailabilityPill(status = controller.getSiteAvailability(site.id))
+                                    if (!site.enabled) {
                                         AdultBadgePill(
-                                            label = site.category,
-                                            containerColor = MaterialTheme.colorScheme.primaryContainer,
-                                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            label = "Disabled",
+                                            containerColor = MaterialTheme.colorScheme.errorContainer,
+                                            contentColor = MaterialTheme.colorScheme.onErrorContainer,
                                         )
-                                        if (!site.enabled) {
-                                            AdultBadgePill(
-                                                label = "Disabled",
-                                                containerColor = MaterialTheme.colorScheme.errorContainer,
-                                                contentColor = MaterialTheme.colorScheme.onErrorContainer,
-                                            )
-                                        }
                                     }
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        if (ownerMode) {
-                                            Switch(
-                                                checked = site.enabled,
-                                                onCheckedChange = { controller.setDirectorySiteEnabled(site.id, it) },
-                                            )
-                                        }
-                                        IconButton(onClick = { showEditorFor = site }) {
-                                            Icon(Icons.Rounded.Edit, contentDescription = "Edit site")
-                                        }
-                                        IconButton(onClick = { deleteCandidate = site }) {
-                                            Icon(Icons.Rounded.Delete, contentDescription = "Delete site", tint = AdultRose)
-                                        }
-                                        IconButton(
-                                            onClick = {
-                                                if (site.enabled) controller.openUrlInActiveTab(site.url)
-                                                else onShowMessage("Enable this website in Owner mode to open it.")
-                                            },
-                                        ) {
-                                            Icon(Icons.Rounded.OpenInBrowser, contentDescription = "Open in Adult Browser")
-                                        }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    if (ownerMode) {
+                                        Switch(
+                                            checked = site.enabled,
+                                            onCheckedChange = { controller.setDirectorySiteEnabled(site.id, it) },
+                                        )
+                                        Spacer(Modifier.weight(1f))
+                                    }
+                                    IconButton(
+                                        onClick = { controller.toggleSiteFavorite(site.id) },
+                                        modifier = Modifier.testTag("adult_directory_fav_${site.id}"),
+                                    ) {
+                                        Icon(
+                                            imageVector = if (site.isFavorite) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                                            contentDescription = if (site.isFavorite) "Remove from favorites" else "Add to favorites",
+                                            tint = if (site.isFavorite) AdultAmber else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    IconButton(onClick = { showEditorFor = site }) {
+                                        Icon(Icons.Rounded.Edit, contentDescription = "Edit site")
+                                    }
+                                    IconButton(onClick = { deleteCandidate = site }) {
+                                        Icon(Icons.Rounded.Delete, contentDescription = "Delete site", tint = AdultRose)
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            if (site.enabled) controller.openUrlInActiveTab(site.url)
+                                            else onShowMessage("Enable this website in Owner mode to open it.")
+                                        },
+                                    ) {
+                                        Icon(Icons.Rounded.OpenInBrowser, contentDescription = "Open in Adult Browser")
                                     }
                                 }
                             }

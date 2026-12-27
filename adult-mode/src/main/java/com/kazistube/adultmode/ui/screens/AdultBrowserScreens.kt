@@ -63,7 +63,10 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material.icons.rounded.Tab
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -106,6 +109,7 @@ import com.kazistube.adultmode.data.AdultDirectorySite
 import com.kazistube.adultmode.data.AdultIsolatedStore
 import com.kazistube.adultmode.data.AdultModeRoute
 import com.kazistube.adultmode.data.AdultModeSettings
+import com.kazistube.adultmode.data.AdultSiteAvailability
 import java.net.URI
 import com.kazistube.adultmode.ui.AdultAmber
 import com.kazistube.adultmode.ui.AdultAmberContainer
@@ -597,10 +601,13 @@ internal fun AdultBrowserHomeScreen(
                     }
 
                     val enabledSites = controller.directory.filter { it.enabled }
-                    val filterCategories = listOf("All") + controller.categories
+                    val filterCategories = listOf("All", "Favorites") + controller.categories
                     val filteredShortcuts = enabledSites.filter { site ->
-                        val matchesCat = selectedShortcutCategory == "All" ||
-                            site.category.equals(selectedShortcutCategory, ignoreCase = true)
+                        val matchesCat = when (selectedShortcutCategory) {
+                            "All" -> true
+                            "Favorites" -> site.isFavorite
+                            else -> site.category.equals(selectedShortcutCategory, ignoreCase = true)
+                        }
                         val q = shortcutSearchQuery.trim()
                         val matchesQuery = q.isEmpty() ||
                             site.title.contains(q, ignoreCase = true) ||
@@ -655,11 +662,30 @@ internal fun AdultBrowserHomeScreen(
                                     }
                                 }
                             }
-                            Text(
-                                text = "Starter shortcuts use verified HTTPS education, wellness, media & community sites. Tap any card to open inside this isolated browser — or add your own HTTPS shortcuts privately.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "Safe HTTPS starter shortcuts — star favorites, verify availability on demand, or add your own HTTPS links privately.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(
+                                    onClick = { controller.verifyAllSitesAvailability() },
+                                    enabled = !controller.isVerifyingAllSites && enabledSites.isNotEmpty(),
+                                    modifier = Modifier.testTag("adult_websites_verify_all"),
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.VerifiedUser,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Text(if (controller.isVerifyingAllSites) " Checking…" else " Verify")
+                                }
+                            }
                             OutlinedTextField(
                                 value = shortcutSearchQuery,
                                 onValueChange = { shortcutSearchQuery = it },
@@ -688,6 +714,9 @@ internal fun AdultBrowserHomeScreen(
                                     FilterChip(
                                         selected = selectedShortcutCategory == cat,
                                         onClick = { selectedShortcutCategory = cat },
+                                        leadingIcon = if (cat == "Favorites") {
+                                            { Icon(Icons.Rounded.Star, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                                        } else null,
                                         label = { Text(cat) },
                                         modifier = Modifier.testTag("adult_websites_cat_${cat.lowercase()}"),
                                     )
@@ -740,6 +769,66 @@ internal fun AdultBrowserHomeScreen(
                             }
                         }
                     } else if (selectedShortcutCategory == "All" && shortcutSearchQuery.isBlank()) {
+                        val favorites = filteredShortcuts.filter { it.isFavorite }
+                        if (favorites.isNotEmpty()) {
+                            item(key = "cat_header_favorites_pinned") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 4.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.Star,
+                                            contentDescription = null,
+                                            tint = AdultAmber,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Text(
+                                            text = "Favorites",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.Bold,
+                                            color = AdultAmber,
+                                        )
+                                    }
+                                    Text(
+                                        text = "${favorites.size}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            items(favorites.chunked(2), key = { row -> "fav_${row.joinToString("_") { it.id }}" }) { pair ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    pair.forEach { site ->
+                                        AdultWebsiteShortcutTile(
+                                            site = site,
+                                            availability = controller.getSiteAvailability(site.id),
+                                            modifier = Modifier.weight(1f),
+                                            testTagPrefix = "adult_fav_shortcut",
+                                            onOpen = { controller.openUrlInActiveTab(site.url) },
+                                            onOpenNewTab = { controller.createNewTab(site.url) },
+                                            onToggleFavorite = { controller.toggleSiteFavorite(site.id) },
+                                            onVerify = { controller.verifySiteAvailability(site) },
+                                            onEdit = { editingShortcut = site },
+                                            onRemove = { deleteShortcutCandidate = site },
+                                        )
+                                    }
+                                    if (pair.size == 1) {
+                                        Spacer(modifier = Modifier.weight(1f))
+                                    }
+                                }
+                            }
+                        }
+
                         val grouped = filteredShortcuts.groupBy { it.category }
                         grouped.forEach { (categoryName, sitesInCategory) ->
                             item(key = "cat_header_$categoryName") {
@@ -771,9 +860,12 @@ internal fun AdultBrowserHomeScreen(
                                     pair.forEach { site ->
                                         AdultWebsiteShortcutTile(
                                             site = site,
+                                            availability = controller.getSiteAvailability(site.id),
                                             modifier = Modifier.weight(1f),
                                             onOpen = { controller.openUrlInActiveTab(site.url) },
                                             onOpenNewTab = { controller.createNewTab(site.url) },
+                                            onToggleFavorite = { controller.toggleSiteFavorite(site.id) },
+                                            onVerify = { controller.verifySiteAvailability(site) },
                                             onEdit = { editingShortcut = site },
                                             onRemove = { deleteShortcutCandidate = site },
                                         )
@@ -793,9 +885,12 @@ internal fun AdultBrowserHomeScreen(
                                 pair.forEach { site ->
                                     AdultWebsiteShortcutTile(
                                         site = site,
+                                        availability = controller.getSiteAvailability(site.id),
                                         modifier = Modifier.weight(1f),
                                         onOpen = { controller.openUrlInActiveTab(site.url) },
                                         onOpenNewTab = { controller.createNewTab(site.url) },
+                                        onToggleFavorite = { controller.toggleSiteFavorite(site.id) },
+                                        onVerify = { controller.verifySiteAvailability(site) },
                                         onEdit = { editingShortcut = site },
                                         onRemove = { deleteShortcutCandidate = site },
                                     )
@@ -875,11 +970,54 @@ internal fun AdultBrowserHomeScreen(
 }
 
 @Composable
+internal fun SiteAvailabilityPill(
+    status: AdultSiteAvailability,
+    modifier: Modifier = Modifier,
+) {
+    when (status) {
+        AdultSiteAvailability.Unchecked -> AdultBadgePill(
+            label = "Not verified",
+            containerColor = MaterialTheme.colorScheme.surface,
+            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = modifier,
+        )
+        AdultSiteAvailability.Checking -> AdultBadgePill(
+            label = "Checking…",
+            containerColor = MaterialTheme.colorScheme.primaryContainer,
+            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+            modifier = modifier,
+        )
+        is AdultSiteAvailability.Reachable -> AdultBadgePill(
+            label = "Online (${status.httpCode})",
+            containerColor = AdultEmeraldContainer,
+            contentColor = AdultEmerald,
+            modifier = modifier,
+        )
+        is AdultSiteAvailability.Restricted -> AdultBadgePill(
+            label = "Restricted (${status.httpCode})",
+            containerColor = AdultAmberContainer,
+            contentColor = AdultAmber,
+            modifier = modifier,
+        )
+        is AdultSiteAvailability.Unavailable -> AdultBadgePill(
+            label = "Unavailable",
+            containerColor = AdultRoseContainer,
+            contentColor = AdultRose,
+            modifier = modifier,
+        )
+    }
+}
+
+@Composable
 private fun AdultWebsiteShortcutTile(
     site: AdultDirectorySite,
+    availability: AdultSiteAvailability,
     modifier: Modifier = Modifier,
+    testTagPrefix: String = "adult_shortcut",
     onOpen: () -> Unit,
     onOpenNewTab: () -> Unit,
+    onToggleFavorite: () -> Unit,
+    onVerify: () -> Unit,
     onEdit: () -> Unit,
     onRemove: () -> Unit,
 ) {
@@ -890,26 +1028,26 @@ private fun AdultWebsiteShortcutTile(
     Card(
         modifier = modifier
             .clickable(onClick = onOpen)
-            .testTag("adult_shortcut_card_${site.id}"),
+            .testTag("${testTagPrefix}_card_${site.id}"),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
         shape = RoundedCornerShape(16.dp),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 12.dp, top = 10.dp, end = 4.dp, bottom = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+                .padding(start = 12.dp, top = 6.dp, end = 0.dp, bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                AdultSiteAvatar(site.title, site.url, site.logoUrl, size = 40.dp)
+                AdultSiteAvatar(site.title, site.url, site.logoUrl, size = 38.dp)
                 Box {
                     IconButton(
                         onClick = { menuOpen = true },
-                        modifier = Modifier.testTag("adult_shortcut_menu_${site.id}"),
+                        modifier = Modifier.testTag("${testTagPrefix}_menu_${site.id}"),
                     ) {
                         Icon(
                             Icons.Rounded.MoreVert,
@@ -932,6 +1070,11 @@ private fun AdultWebsiteShortcutTile(
                             onClick = { menuOpen = false; onOpenNewTab() },
                         )
                         DropdownMenuItem(
+                            text = { Text("Verify Availability") },
+                            leadingIcon = { Icon(Icons.Rounded.VerifiedUser, contentDescription = null) },
+                            onClick = { menuOpen = false; onVerify() },
+                        )
+                        DropdownMenuItem(
                             text = { Text("Edit Shortcut") },
                             leadingIcon = { Icon(Icons.Rounded.Edit, contentDescription = null) },
                             onClick = { menuOpen = false; onEdit() },
@@ -944,33 +1087,43 @@ private fun AdultWebsiteShortcutTile(
                     }
                 }
             }
-            Column(
-                modifier = Modifier.padding(end = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = site.title,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = hostLabel,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (site.description.isNotBlank()) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
                     Text(
-                        text = site.description,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        text = site.title,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = hostLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+                IconButton(
+                    onClick = onToggleFavorite,
+                    modifier = Modifier.testTag("${testTagPrefix}_fav_${site.id}"),
+                ) {
+                    Icon(
+                        imageVector = if (site.isFavorite) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                        contentDescription = if (site.isFavorite) "Remove ${site.title} from favorites" else "Favorite ${site.title}",
+                        tint = if (site.isFavorite) AdultAmber else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+            Box(modifier = Modifier.padding(end = 12.dp)) {
+                SiteAvailabilityPill(status = availability)
             }
         }
     }

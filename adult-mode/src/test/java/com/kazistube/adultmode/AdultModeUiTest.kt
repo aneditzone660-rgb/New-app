@@ -2,6 +2,8 @@ package com.kazistube.adultmode
 
 import android.content.Context
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasTestTag
@@ -370,5 +372,71 @@ class AdultModeUiTest {
         // Home section disappears and browser URL input shows the navigated HTTPS URL
         assertTrue(composeRule.onAllNodesWithText("Adult Websites").fetchSemanticsNodes().isEmpty())
         composeRule.onNodeWithTag("adult_browser_url_input").assertTextContains("https://example.org")
+    }
+
+    @Test
+    fun adultWebsitesSection_favoritesAndNotVerifiedStatusWork() {
+        val mgr = AdultModeSecurityManager(
+            context = context,
+            ageProvider = FailClosedAgeAssuranceProvider,
+            clock = { fakeNowMs },
+            allowTestMode = true,
+        )
+        val store = AdultIsolatedStore(mgr)
+
+        composeRule.setContent {
+            AdultModeFeature(
+                security = mgr,
+                isolatedStore = store,
+                isUnlocked = false,
+                autoEnterTestMode = true,
+                onAuthenticated = {},
+                onLockAndClose = {},
+                onShowMessage = {},
+            )
+        }
+        composeRule.waitForIdle()
+
+        // Verify button is visible and enabled; starter sites start as "Not verified"
+        composeRule.onNodeWithTag("adult_browser_home_list")
+            .performScrollToNode(hasTestTag("adult_websites_verify_all"))
+        composeRule.onNodeWithTag("adult_websites_verify_all")
+            .assertIsDisplayed()
+            .assertIsEnabled()
+
+        val archiveSite = store.getDirectorySites().first { it.title == "Internet Archive" }
+        composeRule.onNodeWithTag("adult_browser_home_list")
+            .performScrollToNode(hasTestTag("adult_shortcut_card_${archiveSite.id}"))
+        composeRule.onNode(
+            hasTestTag("adult_shortcut_card_${archiveSite.id}") and hasText("Not verified")
+        ).assertIsDisplayed()
+
+        // Star the shortcut and confirm persistence in isolated store
+        composeRule.onNodeWithTag("adult_shortcut_fav_${archiveSite.id}").performClick()
+        composeRule.waitForIdle()
+        assertTrue(store.getDirectorySites().first { it.id == archiveSite.id }.isFavorite)
+
+        // Favorites filter chip displays only favorited shortcut(s)
+        composeRule.onNodeWithTag("adult_browser_home_list")
+            .performScrollToNode(hasTestTag("adult_websites_search"))
+        composeRule.onNodeWithTag("adult_websites_cat_favorites")
+            .performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("adult_websites_cat_favorites").assertIsSelected()
+        composeRule.onNodeWithTag("adult_browser_home_list")
+            .performScrollToNode(hasTestTag("adult_shortcut_card_${archiveSite.id}"))
+        composeRule.onNode(
+            hasTestTag("adult_shortcut_card_${archiveSite.id}") and hasText("Internet Archive")
+        ).assertIsDisplayed()
+        assertTrue(composeRule.onAllNodesWithText("Wikipedia").fetchSemanticsNodes().isEmpty())
+
+        // In All view, pinned Favorites section also shows the starred shortcut
+        composeRule.onNodeWithTag("adult_browser_home_list")
+            .performScrollToNode(hasTestTag("adult_websites_cat_all"))
+        composeRule.onNodeWithTag("adult_websites_cat_all").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("adult_browser_home_list")
+            .performScrollToNode(hasTestTag("adult_fav_shortcut_card_${archiveSite.id}"))
+        composeRule.onNodeWithTag("adult_fav_shortcut_card_${archiveSite.id}").assertIsDisplayed()
     }
 }

@@ -9,6 +9,7 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.kazistube.adultmode.data.AdultBrowserIsolationStatus
 import com.kazistube.adultmode.data.AdultIsolatedStore
+import com.kazistube.adultmode.data.AdultSiteAvailability
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -50,6 +51,16 @@ object AdultWebViewIsolation {
             .readTimeout(60, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
+            .build()
+    }
+
+    private val probeClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .cookieJar(okhttp3.CookieJar.NO_COOKIES)
             .build()
     }
 
@@ -187,6 +198,74 @@ object AdultWebViewIsolation {
         429 -> "Too many requests (HTTP 429). Please retry later."
         in 500..599 -> "Server error (HTTP $code). Please retry later."
         else -> "HTTP $code while downloading file."
+    }
+
+    fun classifyAvailabilityCode(code: Int): AdultSiteAvailability = when (code) {
+        in 200..399 -> AdultSiteAvailability.Reachable(code)
+        401 -> AdultSiteAvailability.Restricted(code, "Authentication required (HTTP 401)")
+        403 -> AdultSiteAvailability.Restricted(code, "Access restricted or bot-protected (HTTP 403)")
+        451 -> AdultSiteAvailability.Restricted(code, "Unavailable for legal reasons (HTTP 451)")
+        404, 410 -> AdultSiteAvailability.Unavailable("Page not found (HTTP $code)")
+        429 -> AdultSiteAvailability.Restricted(code, "Rate limited (HTTP 429)")
+        in 500..599 -> AdultSiteAvailability.Unavailable("Server error (HTTP $code)")
+        else -> AdultSiteAvailability.Unavailable("Unexpected status (HTTP $code)")
+    }
+
+    /**
+     * Checks live reachability of a safe public HTTPS shortcut on demand without
+     * loading the full page into WebView or leaking normal browser cookies.
+     * Never bypasses SSL/TLS validation.
+     */
+    suspend fun checkWebsiteAvailability(url: String): AdultSiteAvailability = withContext(Dispatchers.IO) {
+        if (!AdultIsolatedStore.isSafeDirectoryUrl(url)) {
+            return@withContext AdultSiteAvailability.Unavailable("Blocked non-HTTPS or unsafe URL")
+        }
+        runCatching {
+            var currentUrl = url
+            var useGetRange = false
+            var hops = 0
+            while (hops <= 5) {
+                val reqBuilder = Request.Builder()
+                    .url(currentUrl)
+                    .header("User-Agent", ISOLATED_USER_AGENT)
+                if (useGetRange) {
+                    reqBuilder.get().header("Range", "bytes=0-0")
+                } else {
+                    reqBuilder.head()
+                }
+                val code: Int
+                val location: String?
+                probeClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    code = resp.code
+                    location = resp.header("Location")
+                }
+                if (code in setOf(301, 302, 303, 307, 308) && !location.isNullOrBlank()) {
+                    val resolvedNext = runCatching {
+                        java.net.URI(currentUrl).resolve(location).toASCIIString()
+                    }.getOrNull()
+                    if (resolvedNext == null || !AdultIsolatedStore.isSafeDirectoryUrl(resolvedNext)) {
+                        return@withContext AdultSiteAvailability.Unavailable("Redirected to non-HTTPS or unsafe host")
+                    }
+                    currentUrl = resolvedNext
+                    hops++
+                    continue
+                }
+                if (!useGetRange && (code == 405 || code == 501)) {
+                    useGetRange = true
+                    continue
+                }
+                return@withContext classifyAvailabilityCode(code)
+            }
+            AdultSiteAvailability.Unavailable("Too many redirects")
+        }.getOrElse { err ->
+            val msg = when (err) {
+                is javax.net.ssl.SSLException -> "SSL certificate check failed"
+                is java.net.UnknownHostException -> "Domain could not be resolved"
+                is java.net.SocketTimeoutException -> "Connection timed out"
+                else -> err.message?.take(60)?.ifBlank { "Unreachable" } ?: "Unreachable"
+            }
+            AdultSiteAvailability.Unavailable(msg)
+        }
     }
 
     /**

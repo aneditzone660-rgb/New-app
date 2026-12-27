@@ -116,6 +116,7 @@ class AdultIsolatedStore(
                 description = obj.optString("description", ""),
                 category = obj.optString("category", "General"),
                 enabled = obj.optBoolean("enabled", true),
+                isFavorite = obj.optBoolean("isFavorite", false),
                 addedAtMs = obj.optLong("addedAt", 0L),
             )
         }
@@ -196,6 +197,15 @@ class AdultIsolatedStore(
         val current = getDirectorySites()
         if (current.none { it.id == id }) return Result.failure(IllegalArgumentException("Directory entry not found."))
         return writeDirectory(current.map { if (it.id == id) it.copy(enabled = enabled) else it })
+    }
+
+    fun toggleDirectorySiteFavorite(id: String): Result<Boolean> {
+        if (!security.isSessionValid()) return Result.failure(SecurityException("Authentication required."))
+        val current = getDirectorySites()
+        val existing = current.find { it.id == id }
+            ?: return Result.failure(IllegalArgumentException("Directory entry not found."))
+        val nextFav = !existing.isFavorite
+        return writeDirectory(current.map { if (it.id == id) it.copy(isFavorite = nextFav) else it }).map { nextFav }
     }
 
     fun removeDirectorySite(id: String): Result<Unit> {
@@ -472,6 +482,7 @@ class AdultIsolatedStore(
                         .put("description", it.description)
                         .put("category", it.category)
                         .put("enabled", it.enabled)
+                        .put("isFavorite", it.isFavorite)
                         .put("addedAt", it.addedAtMs)
                 )
             }
