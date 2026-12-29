@@ -92,6 +92,7 @@ import com.example.data.db.HistoryEntity
 import com.example.data.db.RecentlyWatchedEntity
 import com.example.ui.components.KazisBadgePill
 import com.example.ui.components.KazisBrandLogo
+import com.example.ui.i18n.LocalKazisStrings
 import com.example.ui.theme.CyanContainer
 import com.example.ui.theme.CyanPulse
 import com.example.ui.theme.EmeraldContainer
@@ -142,6 +143,7 @@ fun HomeScreen(
     modifier: Modifier = Modifier,
 ) {
     val clipboard = LocalClipboardManager.current
+    val strings = LocalKazisStrings.current
     var query by remember { mutableStateOf("") }
     var showMoreSheet by remember { mutableStateOf(false) }
 
@@ -203,7 +205,7 @@ fun HomeScreen(
                                 color = MaterialTheme.colorScheme.onSurface,
                             )
                             Text(
-                                text = "by KazisMods",
+                                text = strings.byline,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary,
                             )
@@ -247,7 +249,7 @@ fun HomeScreen(
                         onValueChange = { query = it },
                         placeholder = {
                             Text(
-                                "Search Google or paste video URL…",
+                                strings.searchPlaceholder,
                                 style = MaterialTheme.typography.bodyMedium,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -575,8 +577,8 @@ fun HomeScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Recent Downloads", style = MaterialTheme.typography.titleMedium)
-                    TextButton(onClick = onOpenDownloads) { Text("All Downloads") }
+                    Text(strings.recentDownloads, style = MaterialTheme.typography.titleMedium)
+                    TextButton(onClick = onOpenDownloads) { Text(if (strings.language.code == "BN") "সবগুলো" else "All Downloads") }
                 }
             }
             if (completedRecent.isEmpty()) {

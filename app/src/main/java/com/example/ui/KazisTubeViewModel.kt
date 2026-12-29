@@ -8,7 +8,11 @@ import android.os.StatFs
 import android.webkit.WebStorage
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
 import com.example.KazisTubeApp
+import com.example.network.RemoteAppConfig
+import com.example.network.RemoteConfigClient
+import com.example.ui.i18n.AppLanguage
 import com.kazistube.adultmode.browser.AdultWebViewIsolation
 import com.example.data.db.AppSettingsEntity
 import com.example.data.db.BookmarkEntity
@@ -73,6 +77,14 @@ sealed class BackendTestState {
     data object Testing : BackendTestState()
     data class Success(val message: String) : BackendTestState()
     data class Error(val message: String) : BackendTestState()
+}
+
+sealed class RemoteUpdateCheckState {
+    data object Idle : RemoteUpdateCheckState()
+    data object Checking : RemoteUpdateCheckState()
+    data class UpToDate(val message: String) : RemoteUpdateCheckState()
+    data class UpdateFound(val config: RemoteAppConfig) : RemoteUpdateCheckState()
+    data class Error(val message: String) : RemoteUpdateCheckState()
 }
 
 data class StorageStats(
@@ -264,6 +276,12 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
 
     private val _backendTestState = MutableStateFlow<BackendTestState>(BackendTestState.Idle)
     val backendTestState: StateFlow<BackendTestState> = _backendTestState.asStateFlow()
+
+    private val _remoteUpdateState = MutableStateFlow<RemoteUpdateCheckState>(RemoteUpdateCheckState.Idle)
+    val remoteUpdateState: StateFlow<RemoteUpdateCheckState> = _remoteUpdateState.asStateFlow()
+
+    private val _activeUpdateDialogConfig = MutableStateFlow<RemoteAppConfig?>(null)
+    val activeUpdateDialogConfig: StateFlow<RemoteAppConfig?> = _activeUpdateDialogConfig.asStateFlow()
 
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val events: SharedFlow<String> = _events.asSharedFlow()
@@ -1244,8 +1262,49 @@ class KazisTubeViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun setThemeMode(mode: ThemeMode) = updateSettings { it.copy(themeMode = mode.name) }
+    fun setAppLanguage(language: AppLanguage) = updateSettings { it.copy(appLanguage = language.code) }
     fun setSearchEngine(engine: SearchEngine) = updateSettings {
         it.copy(searchEngine = engine.name, homeUrl = engine.homeUrl)
+    }
+
+    fun checkRemoteAppUpdate(serverUrl: String) {
+        val cleaned = serverUrl.trim()
+        if (cleaned.isEmpty()) {
+            _remoteUpdateState.value = RemoteUpdateCheckState.Error("Enter an https:// KazisTube Admin server URL first.")
+            return
+        }
+        _remoteUpdateState.value = RemoteUpdateCheckState.Checking
+        viewModelScope.launch {
+            updateSettings { it.copy(adminServerUrl = cleaned) }
+            val res = RemoteConfigClient.fetchConfig(cleaned)
+            res.fold(
+                onSuccess = { cfg ->
+                    val currentCode = BuildConfig.VERSION_CODE
+                    if (cfg.maintenanceMode || cfg.hasUpdateFor(currentCode) || cfg.requiresForceUpdate(currentCode)) {
+                        _remoteUpdateState.value = RemoteUpdateCheckState.UpdateFound(cfg)
+                        _activeUpdateDialogConfig.value = cfg
+                    } else {
+                        val ver = cfg.latestVersionName.ifBlank { BuildConfig.VERSION_NAME }
+                        _remoteUpdateState.value = RemoteUpdateCheckState.UpToDate(
+                            "KazisTube v${BuildConfig.VERSION_NAME} is up to date (latest: v$ver)."
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _remoteUpdateState.value = RemoteUpdateCheckState.Error(
+                        err.message ?: "Could not reach update server."
+                    )
+                },
+            )
+        }
+    }
+
+    fun dismissRemoteUpdateDialog() {
+        val current = _activeUpdateDialogConfig.value
+        if (current != null && current.requiresForceUpdate(BuildConfig.VERSION_CODE)) {
+            return
+        }
+        _activeUpdateDialogConfig.value = null
     }
 
     fun testExtractorBackend(url: String) {

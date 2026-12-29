@@ -26,3 +26,4 @@ rootProject.name = "KazisTube"
 
 include(":app")
 include(":adult-mode")
+include(":admin-app")

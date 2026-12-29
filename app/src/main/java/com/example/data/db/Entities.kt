@@ -118,6 +118,9 @@ data class AppSettingsEntity(
     val pexelsApiKeyEnc: String = "",
     val pixabayApiKeyEnc: String = "",
     val youtubeApiKeyEnc: String = "",
+    // v3 settings (bilingual UI & optional remote update check URL)
+    val appLanguage: String = "EN",
+    val adminServerUrl: String = "",
 ) {
     val searchEngineEnum: SearchEngine
         get() = runCatching { SearchEngine.valueOf(searchEngine) }.getOrDefault(SearchEngine.GOOGLE)

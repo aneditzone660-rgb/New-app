@@ -14,7 +14,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         HistoryEntity::class,
         AppSettingsEntity::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = false,
 )
 abstract class KazisTubeDatabase : RoomDatabase() {
@@ -116,6 +116,17 @@ abstract class KazisTubeDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Non-destructive v2 -> v3 migration adding display language and optional
+         * remote update server URL while keeping every user record untouched.
+         */
+        val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE app_settings ADD COLUMN appLanguage TEXT NOT NULL DEFAULT 'EN'")
+                db.execSQL("ALTER TABLE app_settings ADD COLUMN adminServerUrl TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         fun getInstance(context: Context): KazisTubeDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -123,7 +134,7 @@ abstract class KazisTubeDatabase : RoomDatabase() {
                     KazisTubeDatabase::class.java,
                     DB_NAME,
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .addCallback(object : Callback() {
                         override fun onCreate(db: SupportSQLiteDatabase) {
                             super.onCreate(db)
@@ -133,9 +144,9 @@ abstract class KazisTubeDatabase : RoomDatabase() {
                                 (id, homeUrl, searchEngine, themeMode, wifiOnly, autoDetectMedia,
                                  desktopModeDefault, maxConcurrentDownloads, defaultDownloadLocation, extractorBackendUrl,
                                  autoLockTimeoutSec, biometricEnabled, defaultTreeUri, gallerySortMode,
-                                 pexelsApiKeyEnc, pixabayApiKeyEnc, youtubeApiKeyEnc)
+                                 pexelsApiKeyEnc, pixabayApiKeyEnc, youtubeApiKeyEnc, appLanguage, adminServerUrl)
                                 VALUES (1, 'https://www.google.com', 'GOOGLE', 'DARK', 0, 1, 0, 2, 'PUBLIC_DOWNLOADS', '',
-                                        60, 0, '', 'NEWEST', '', '', '')
+                                        60, 0, '', 'NEWEST', '', '', '', 'EN', '')
                                 """.trimIndent()
                             )
                         }

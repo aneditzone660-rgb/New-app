@@ -91,10 +91,13 @@ import com.example.gallery.GallerySortMode
 import com.example.gallery.MediaStoreGalleryLoader
 import com.example.ui.BackendTestState
 import com.example.ui.DecryptedDiscoveryKeys
+import com.example.ui.RemoteUpdateCheckState
 import com.example.ui.StorageStats
 import com.example.ui.components.ConfirmDeleteDialog
 import com.example.ui.components.KazisBadgePill
 import com.example.ui.components.KazisEmptyState
+import com.example.ui.i18n.AppLanguage
+import com.example.ui.i18n.LocalKazisStrings
 import com.example.ui.theme.AmberContainer
 import com.example.ui.theme.AmberPaused
 import com.example.ui.theme.EmeraldContainer
@@ -288,9 +291,12 @@ fun SettingsScreen(
     decryptedKeys: DecryptedDiscoveryKeys,
     onUpdateSettings: ((AppSettingsEntity) -> AppSettingsEntity) -> Unit,
     onSetTheme: (ThemeMode) -> Unit,
+    onSetLanguage: (AppLanguage) -> Unit = {},
     onSetSearchEngine: (SearchEngine) -> Unit,
     onSaveDiscoveryKeys: (pexels: String, pixabay: String, youtube: String) -> Unit,
     onTestBackend: (String) -> Unit,
+    remoteUpdateState: RemoteUpdateCheckState = RemoteUpdateCheckState.Idle,
+    onCheckUpdates: (String) -> Unit = {},
     onLockVaultNow: () -> Unit,
     onClearCache: () -> Unit,
     onOpenBookmarks: () -> Unit,
@@ -302,9 +308,13 @@ fun SettingsScreen(
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val strings = LocalKazisStrings.current
     val context = LocalContext.current
     var backendUrlInput by remember(settings.extractorBackendUrl) {
         mutableStateOf(settings.extractorBackendUrl)
+    }
+    var adminUrlInput by remember(settings.adminServerUrl) {
+        mutableStateOf(settings.adminServerUrl)
     }
     var pexelsKey by remember(decryptedKeys.pexels) { mutableStateOf(decryptedKeys.pexels) }
     var pixabayKey by remember(decryptedKeys.pixabay) { mutableStateOf(decryptedKeys.pixabay) }
@@ -312,6 +322,7 @@ fun SettingsScreen(
     var showChangePinDialog by remember { mutableStateOf(false) }
 
     val currentTheme = runCatching { ThemeMode.valueOf(settings.themeMode) }.getOrDefault(ThemeMode.DARK)
+    val currentLanguage = AppLanguage.fromCode(settings.appLanguage)
     val currentGallerySort = runCatching { GallerySortMode.valueOf(settings.gallerySortMode) }.getOrDefault(GallerySortMode.NEWEST)
 
     val notifGranted = remember(context) {
@@ -329,9 +340,9 @@ fun SettingsScreen(
         ) {
             item {
                 Column(modifier = Modifier.padding(bottom = 4.dp)) {
-                    Text("Settings", style = MaterialTheme.typography.headlineMedium)
+                    Text(strings.settingsTitle, style = MaterialTheme.typography.headlineMedium)
                     Text(
-                        "Appearance, browser, downloads, gallery, vault security & integrations",
+                        strings.settingsSubtitle,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -340,7 +351,7 @@ fun SettingsScreen(
 
             // Quick Library Links
             item {
-                SettingsSectionCard(title = "Library & Shortcuts") {
+                SettingsSectionCard(title = strings.sectionLibrary) {
                     NavRowItem("Bookmarks", "$bookmarksCount saved site(s)", Icons.Rounded.Bookmark, onOpenBookmarks)
                     NavRowItem("Browsing History", "$historyCount recent visit(s)", Icons.Rounded.History, onOpenHistory)
                     NavRowItem("File Manager (SAF)", "Manage user-granted folders", Icons.Rounded.Storage, onOpenFileManager)
@@ -348,15 +359,31 @@ fun SettingsScreen(
                 }
             }
 
-            // 1. Appearance
+            // 1. Appearance & Language
             item {
-                SettingsSectionCard(title = "Appearance") {
+                SettingsSectionCard(title = strings.sectionAppearance) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         ThemeMode.entries.forEach { mode ->
                             FilterChip(
                                 selected = currentTheme == mode,
                                 onClick = { onSetTheme(mode) },
                                 label = { Text(mode.name.lowercase().replaceFirstChar { it.uppercase() }) },
+                            )
+                        }
+                    }
+                    Text(strings.languageLabel, style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        strings.languageSubtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        AppLanguage.entries.forEach { lang ->
+                            FilterChip(
+                                selected = currentLanguage == lang,
+                                onClick = { onSetLanguage(lang) },
+                                label = { Text(lang.displayLabel) },
+                                modifier = Modifier.testTag("settings_lang_${lang.code.lowercase()}"),
                             )
                         }
                     }
@@ -716,6 +743,84 @@ fun SettingsScreen(
                 }
             }
 
+            // 9b. Optional Remote Update & Config Server
+            item {
+                SettingsSectionCard(title = strings.sectionUpdates) {
+                    Text(
+                        "Optionally connect your KazisTube Admin HTTPS server to check for new releases, maintenance notices, and recommended config. No credentials are stored in this app.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = adminUrlInput,
+                        onValueChange = { adminUrlInput = it },
+                        label = { Text(strings.adminServerUrlLabel) },
+                        placeholder = { Text("https://admin.yourdomain.com") },
+                        singleLine = true,
+                        leadingIcon = { Icon(Icons.Rounded.CloudSync, contentDescription = null) },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_admin_url_input"),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Button(
+                            onClick = {
+                                onUpdateSettings { it.copy(adminServerUrl = adminUrlInput.trim()) }
+                                onCheckUpdates(adminUrlInput.trim())
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.testTag("settings_check_updates_button"),
+                        ) {
+                            Text(strings.checkUpdatesNow)
+                        }
+                        if (adminUrlInput.isNotBlank()) {
+                            TextButton(onClick = {
+                                adminUrlInput = ""
+                                onUpdateSettings { it.copy(adminServerUrl = "") }
+                            }) {
+                                Text("Clear")
+                            }
+                        }
+                    }
+                    when (remoteUpdateState) {
+                        RemoteUpdateCheckState.Idle -> Unit
+                        RemoteUpdateCheckState.Checking -> Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Text("Checking update server…", style = MaterialTheme.typography.bodySmall)
+                        }
+                        is RemoteUpdateCheckState.UpToDate -> Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = EmeraldSuccess, modifier = Modifier.size(16.dp))
+                            Text(remoteUpdateState.message, style = MaterialTheme.typography.bodySmall, color = EmeraldSuccess)
+                        }
+                        is RemoteUpdateCheckState.UpdateFound -> Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(Icons.Rounded.Info, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
+                            Text(
+                                "v${remoteUpdateState.config.latestVersionName} available",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                        is RemoteUpdateCheckState.Error -> Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(Icons.Rounded.ErrorOutline, contentDescription = null, tint = RoseError, modifier = Modifier.size(16.dp))
+                            Text(remoteUpdateState.message, style = MaterialTheme.typography.bodySmall, color = RoseError)
+                        }
+                    }
+                }
+            }
+
             // 10. About KazisTube
             item {
                 SettingsSectionCard(title = "About") {
@@ -988,7 +1093,7 @@ fun AboutScreen(
                 item {
                     SettingsSectionCard(title = "Architecture") {
                         Text(
-                            "Kotlin • Jetpack Compose • Material 3 • Room Database (v2) • OkHttp • Storage Access Framework • Android Keystore & BiometricPrompt",
+                            "Kotlin • Jetpack Compose • Material 3 • Room Database (v3) • OkHttp • Media3 ExoPlayer • Storage Access Framework • Android Keystore & BiometricPrompt",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

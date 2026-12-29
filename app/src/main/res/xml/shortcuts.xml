@@ -8,7 +8,7 @@
         android:shortcutLongLabel="@string/shortcut_browser_long">
         <intent
             android:action="android.intent.action.VIEW"
-            android:targetPackage="com.aistudio.kazistube.kzmdvq"
+            android:targetPackage="com.kazismodstube"
             android:targetClass="com.example.MainActivity">
             <extra android:name="open_tab" android:value="browser" />
         </intent>
@@ -21,7 +21,7 @@
         android:shortcutLongLabel="@string/shortcut_downloads_long">
         <intent
             android:action="android.intent.action.VIEW"
-            android:targetPackage="com.aistudio.kazistube.kzmdvq"
+            android:targetPackage="com.kazismodstube"
             android:targetClass="com.example.MainActivity">
             <extra android:name="open_downloads" android:value="true" />
         </intent>
@@ -34,7 +34,7 @@
         android:shortcutLongLabel="@string/shortcut_gallery_long">
         <intent
             android:action="android.intent.action.VIEW"
-            android:targetPackage="com.aistudio.kazistube.kzmdvq"
+            android:targetPackage="com.kazismodstube"
             android:targetClass="com.example.MainActivity">
             <extra android:name="open_tab" android:value="gallery" />
         </intent>

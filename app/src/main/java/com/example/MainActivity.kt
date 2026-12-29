@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
@@ -16,14 +17,20 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Home
@@ -35,8 +42,10 @@ import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -46,17 +55,24 @@ import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
@@ -85,6 +101,9 @@ import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.KazisMediaPlayerScreen
 import com.example.ui.screens.PrivateStoreScreen
 import com.example.ui.screens.SettingsScreen
+import com.example.ui.i18n.AppLanguage
+import com.example.ui.i18n.LocalKazisStrings
+import com.example.ui.i18n.kazisStringsFor
 import com.example.ui.theme.KazisTubeTheme
 import com.example.ui.theme.ThemeMode
 import com.example.util.UrlAndFormatUtils
@@ -201,6 +220,10 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
     val themeMode = remember(settings.themeMode) {
         runCatching { ThemeMode.valueOf(settings.themeMode) }.getOrDefault(ThemeMode.DARK)
     }
+    val appLanguage = remember(settings.appLanguage) {
+        AppLanguage.fromCode(settings.appLanguage)
+    }
+    val strings = remember(appLanguage) { kazisStringsFor(appLanguage) }
     val gallerySortMode = remember(settings.gallerySortMode) {
         runCatching { GallerySortMode.valueOf(settings.gallerySortMode) }.getOrDefault(GallerySortMode.NEWEST)
     }
@@ -254,6 +277,8 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
     val formatSheetMedia by viewModel.formatSheetMedia.collectAsStateWithLifecycle()
     val activePlayerRequest by viewModel.activePlayerRequest.collectAsStateWithLifecycle()
     val backendTestState by viewModel.backendTestState.collectAsStateWithLifecycle()
+    val remoteUpdateState by viewModel.remoteUpdateState.collectAsStateWithLifecycle()
+    val activeUpdateDialogConfig by viewModel.activeUpdateDialogConfig.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     var deleteCandidate by remember { mutableStateOf<DownloadEntity?>(null) }
@@ -287,28 +312,54 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
     val showBottomBar = activeOverlay == ActiveOverlay.NONE
 
     KazisTubeTheme(themeMode = themeMode) {
+        CompositionLocalProvider(LocalKazisStrings provides strings) {
         if (showSplash) {
-            androidx.compose.foundation.layout.Column(
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(32.dp),
-                horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally,
-                verticalArrangement = androidx.compose.foundation.layout.Arrangement.Center,
+                    .background(
+                        Brush.radialGradient(
+                            colors = listOf(
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.24f),
+                                MaterialTheme.colorScheme.background,
+                            ),
+                        )
+                    ),
+                contentAlignment = Alignment.Center,
             ) {
-                com.example.ui.components.KazisBrandLogo(size = 104.dp, cornerRadius = 26.dp)
-                androidx.compose.foundation.layout.Spacer(Modifier.padding(top = 18.dp))
-                Text(
-                    text = "KazisTube",
-                    style = MaterialTheme.typography.headlineLarge,
-                    color = MaterialTheme.colorScheme.onBackground,
-                )
-                Text(
-                    text = "by KazisMods",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary,
-                )
+                Column(
+                    modifier = Modifier.padding(32.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    com.example.ui.components.KazisBrandLogo(size = 112.dp, cornerRadius = 28.dp)
+                    Spacer(Modifier.height(20.dp))
+                    Text(
+                        text = "KazisTube",
+                        style = MaterialTheme.typography.headlineLarge.copy(fontWeight = FontWeight.Bold),
+                        color = MaterialTheme.colorScheme.onBackground,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = strings.byline,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                    ) {
+                        Text(
+                            text = "v${BuildConfig.VERSION_NAME}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                        )
+                    }
+                }
             }
-            return@KazisTubeTheme
+            return@CompositionLocalProvider
         }
 
         // Full-screen Media3 ExoPlayer overlay (Watch-before-Download & local playback)
@@ -318,7 +369,7 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
                 onClose = viewModel::closePlayer,
                 onDownloadClick = if (req.downloadOptionAvailable) viewModel::downloadFromActivePlayer else null,
             )
-            return@KazisTubeTheme
+            return@CompositionLocalProvider
         }
 
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -335,13 +386,15 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
                         ) {
                             MainNavTab.entries.forEach { tab ->
                                 val selected = selectedTab == tab
+                                val tabLabel = localizedNavLabel(tab, strings)
                                 NavigationBarItem(
                                     selected = selected,
                                     onClick = { viewModel.selectTab(tab) },
-                                    label = { Text(tab.label, maxLines = 1) },
+                                    label = { Text(tabLabel, maxLines = 1) },
                                     icon = {
                                         NavTabIcon(
                                             tab = tab,
+                                            label = tabLabel,
                                             selected = selected,
                                             activeDownloadCount = activeDownloads.size,
                                             detectedMediaCount = activeTab.detectedMedia.size,
@@ -366,13 +419,15 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
                         ) {
                             MainNavTab.entries.forEach { tab ->
                                 val selected = selectedTab == tab
+                                val tabLabel = localizedNavLabel(tab, strings)
                                 NavigationRailItem(
                                     selected = selected,
                                     onClick = { viewModel.selectTab(tab) },
-                                    label = { Text(tab.label) },
+                                    label = { Text(tabLabel) },
                                     icon = {
                                         NavTabIcon(
                                             tab = tab,
+                                            label = tabLabel,
                                             selected = selected,
                                             activeDownloadCount = activeDownloads.size,
                                             detectedMediaCount = activeTab.detectedMedia.size,
@@ -556,6 +611,9 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
                                         decryptedKeys = decryptedKeys,
                                         onUpdateSettings = viewModel::updateSettings,
                                         onSetTheme = viewModel::setThemeMode,
+                                        onSetLanguage = viewModel::setAppLanguage,
+                                        remoteUpdateState = remoteUpdateState,
+                                        onCheckUpdates = viewModel::checkRemoteAppUpdate,
                                         onSetSearchEngine = viewModel::setSearchEngine,
                                         onSaveDiscoveryKeys = viewModel::saveDiscoveryApiKeys,
                                         onTestBackend = viewModel::testExtractorBackend,
@@ -623,12 +681,84 @@ private fun KazisTubeRoot(viewModel: KazisTubeViewModel) {
                 onDismiss = { deleteCandidate = null },
             )
         }
+
+        // Optional Remote Update / Maintenance Dialog published by KazisTube Admin
+        activeUpdateDialogConfig?.let { cfg ->
+            val forced = cfg.requiresForceUpdate(BuildConfig.VERSION_CODE)
+            val dialogTitle = when {
+                cfg.maintenanceMode -> strings.maintenanceNoticeTitle
+                forced -> strings.mandatoryUpdateTitle
+                else -> cfg.updateTitle.ifBlank { strings.updateAvailableTitle }
+            }
+            val dialogBody = buildString {
+                if (cfg.maintenanceMode && cfg.announcement.isNotBlank()) {
+                    append(cfg.announcement)
+                }
+                if (cfg.hasUpdateFor(BuildConfig.VERSION_CODE)) {
+                    if (isNotEmpty()) append("\n\n")
+                    append("Latest version: v${cfg.latestVersionName} (current: v${BuildConfig.VERSION_NAME})")
+                    if (cfg.updateNotes.isNotBlank()) {
+                        append("\n\n")
+                        append(cfg.updateNotes)
+                    }
+                } else if (isEmpty() && cfg.announcement.isNotBlank()) {
+                    append(cfg.announcement)
+                }
+            }.ifBlank { "A new app configuration or update is available." }
+
+            AlertDialog(
+                onDismissRequest = { if (!forced) viewModel.dismissRemoteUpdateDialog() },
+                title = { Text(dialogTitle) },
+                text = { Text(dialogBody) },
+                confirmButton = {
+                    if (cfg.apkDownloadUrl.startsWith("https://", ignoreCase = true)) {
+                        Button(
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(cfg.apkDownloadUrl)))
+                                }.onFailure {
+                                    viewModel.emitMessage("Could not open update URL.")
+                                }
+                                if (!forced) viewModel.dismissRemoteUpdateDialog()
+                            },
+                            modifier = Modifier.testTag("remote_update_open_button"),
+                        ) {
+                            Text(strings.updateNow)
+                        }
+                    } else if (!forced) {
+                        Button(
+                            onClick = viewModel::dismissRemoteUpdateDialog,
+                            modifier = Modifier.testTag("remote_update_ok_button"),
+                        ) {
+                            Text("OK")
+                        }
+                    }
+                },
+                dismissButton = {
+                    if (!forced && cfg.apkDownloadUrl.startsWith("https://", ignoreCase = true)) {
+                        TextButton(onClick = viewModel::dismissRemoteUpdateDialog) {
+                            Text(strings.dismiss)
+                        }
+                    }
+                },
+            )
+        }
+        }
     }
+}
+
+private fun localizedNavLabel(tab: MainNavTab, strings: com.example.ui.i18n.KazisStrings): String = when (tab) {
+    MainNavTab.HOME -> strings.navHome
+    MainNavTab.BROWSER -> strings.navBrowser
+    MainNavTab.DOWNLOADS -> strings.navDownloads
+    MainNavTab.GALLERY -> strings.navGallery
+    MainNavTab.SETTINGS -> strings.navSettings
 }
 
 @Composable
 private fun NavTabIcon(
     tab: MainNavTab,
+    label: String,
     selected: Boolean,
     activeDownloadCount: Int,
     detectedMediaCount: Int,
@@ -656,10 +786,10 @@ private fun NavTabIcon(
                 }
             }
         ) {
-            Icon(icon, contentDescription = tab.label)
+            Icon(icon, contentDescription = label)
         }
     } else {
-        Icon(icon, contentDescription = tab.label)
+        Icon(icon, contentDescription = label)
     }
 }
 

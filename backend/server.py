@@ -1,11 +1,29 @@
 from __future__ import annotations
 
+import os
 from urllib.parse import urlparse
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import yt_dlp
 
-app = FastAPI(title="KazisTube Optional Self-Hosted Extractor", version="1.0.0")
+from admin_api import init_admin_db, router as admin_router
+
+app = FastAPI(title="KazisTube Backend & Admin Control Plane", version="2.0.0")
+
+_cors_raw = os.getenv("ADMIN_CORS_ORIGINS", "").strip()
+if _cors_raw:
+    _origins = [o.strip() for o in _cors_raw.split(",") if o.strip()]
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_origins,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-Bootstrap-Token"],
+    )
+
+init_admin_db()
+app.include_router(admin_router)
 
 
 class ExtractRequest(BaseModel):
